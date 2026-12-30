@@ -131,11 +131,24 @@ def _resolve(
 _MAX_LOG_LINES = 200
 _MAX_JSON_LOG_BYTES = 20 * 1024 * 1024  # 20 MB (JSON is larger)
 _MAX_FILE_BYTES = 512 * 1024  # 512 KB for fetched log files
-_ERROR_PATTERNS = re.compile(
-    r"(FAILED!|UNREACHABLE|fatal:|Traceback|failed=[1-9])",
-)
-_ERROR_NOISE = re.compile(r"failed=0|RETRYING:")
-_RUN_END_MARKER = re.compile(r"\| RUN END RESULT_")
+_FAILED_COUNT = re.compile(r"failed=[1-9]")
+_RUN_END_MARKER = "| RUN END RESULT_"
+
+
+def _has_error(line: str) -> bool:
+    """Search literal summary markers directly. Only a failure count needs a regex."""
+    return (
+        "FAILED!" in line
+        or "UNREACHABLE" in line
+        or "fatal:" in line
+        or "Traceback" in line
+        or ("failed=" in line and _FAILED_COUNT.search(line) is not None)
+    )
+
+
+def _is_error_noise(line: str) -> bool:
+    """Check both fixed, case-sensitive markers without a regex scan per hit."""
+    return "failed=0" in line or "RETRYING:" in line
 
 
 def _no_log_url_error(build: dict, uuid: str) -> str:

@@ -8,7 +8,7 @@ import re
 from collections import deque
 from collections.abc import Iterator
 from io import StringIO
-from itertools import islice
+from itertools import chain, islice
 from time import monotonic
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -29,16 +29,22 @@ from ..helpers import (
     strip_ansi,
     strip_zuul_timestamp,
 )
-from ..log_search import LogPattern, iter_log_batches, iter_log_lines, search_log
+from ..log_search import (
+    LogPattern,
+    iter_log_batches,
+    iter_log_counts,
+    iter_log_lines,
+    search_numbered_log,
+)
 from ..server import mcp
 from ._common import (
-    _ERROR_NOISE,
-    _ERROR_PATTERNS,
     _MAX_FILE_BYTES,
     _MAX_LOG_LINES,
     _READ_ONLY,
     _RUN_END_MARKER,
     _decompress_gzip,
+    _has_error,
+    _is_error_noise,
     _no_log_url_error,
     _resolve,
     _validate_log_url,
@@ -50,6 +56,11 @@ _MAX_GREP_LENGTH = 512
 _GREP_TIMEOUT = 10.0
 # Preserve the existing rejection of common nested quantifiers.
 _NESTED_QUANTIFIER_RE = re.compile(r"[+*}\?]\)?[+*{]")
+_SIMPLE_LITERAL = re.compile(r"[A-Za-z0-9 _-]{3,}")
+# A 32 KiB batch can hold only 128-400 ordinary timestamped task lines.
+_MIN_PROBE_LINES = 128
+_PROBE_BACKOFF_LINES = 512
+_MAX_DIRECT_PROBE_CHARS = 64 * 1024
 
 
 _MAX_TAIL_LINES = 500
@@ -58,13 +69,26 @@ _HREF = re.compile(r'href="([^"?][^"]*)"')
 
 
 def _display(line: str) -> str:
-    return strip_zuul_timestamp(line)[:500]
+    return strip_zuul_timestamp(line, limit=500)
 
 
 def _grep_lines(
     text: str, grep: str, deadline: float, filter_noise: bool, limit: int, context: int
 ) -> dict[str, Any]:
     pattern = LogPattern(grep)
+    literal = _SIMPLE_LITERAL.fullmatch(grep) is not None
+    # For compact logs the entire input is already a bounded probe. A
+    # literal miss can skip splitting and per-line matching, even when
+    # timestamped records leave too few lines in each batch to probe.
+    if literal and 0 < len(text) <= _MAX_DIRECT_PROBE_CHARS:
+        if monotonic() >= deadline:
+            raise TimeoutError
+        if not pattern.search(text):
+            total = sum(count for _, count in iter_log_counts(text))
+            if monotonic() >= deadline:
+                raise TimeoutError
+            return {"total_lines": total, "grep": grep, "matched": 0, "lines": []}
+
     query = grep.lower()
     ignore_noise = filter_noise and "retrying" not in query and "failed=0" not in query
 
@@ -74,13 +98,46 @@ def _grep_lines(
             raise TimeoutError
         return pattern.search(line[:1000])
 
-    result = search_log(
-        iter_log_lines(text),
+    def numbered_batches() -> Iterator[enumerate[str]]:
+        total = 0
+        probe_after = 0
+        keep = max(context, 1)
+        min_lines = max(_MIN_PROBE_LINES, 2 * context + 1)
+        for _, batch in iter_log_batches(text):
+            first = total + 1
+            total += len(batch)
+            # Only a negative literal probe can rule out every line. A positive
+            # still needs per-line matching, the character cap and noise checks.
+            # A likely first-line hit avoids the join. Only the Rust matcher
+            # decides whether a line matches, including Unicode case folding.
+            if (
+                literal
+                and len(batch) >= min_lines
+                and (first > probe_after or len(batch) >= _PROBE_BACKOFF_LINES)
+                and query not in batch[0][:1000].lower()
+            ):
+                if monotonic() >= deadline:
+                    raise TimeoutError
+                if not pattern.search("\n".join(batch)):
+                    # Preserve context at both edges and always report the last
+                    # line number, even with no context and no subsequent hits.
+                    if context:
+                        yield enumerate(batch[:context], first)
+                    yield enumerate(batch[-keep:], total - keep + 1)
+                    continue
+                # A positive probe cost an extra join and scan. For frequent
+                # matches, back off briefly unless the next batch is dense
+                # enough to save at least that many individual searches.
+                probe_after = total + _PROBE_BACKOFF_LINES
+            yield enumerate(batch, first)
+
+    result = search_numbered_log(
+        chain.from_iterable(numbered_batches()),
         matches,
         context=context,
         limit=limit,
         display=_display,
-        ignore=_ERROR_NOISE.search if ignore_noise else None,
+        ignore=_is_error_noise if ignore_noise else None,
     )
     output: dict[str, Any] = {
         "total_lines": result.total_lines,
@@ -112,16 +169,16 @@ def _page(text: str, offset: int, end_line: int = 0) -> dict[str, Any]:
     return {"total_lines": total, "count": len(page), "lines": page, "has_more": stop < total}
 
 
-def _scan_log(text: str, keep: int, errors: list[dict] | None = None) -> tuple[int, Iterator[str]]:
-    """Count lines, optionally collecting errors. Keep offsets, not copies of long lines."""
+def _scan_log(text: str, keep: int, errors: list[dict]) -> tuple[int, Iterator[str]]:
+    """Count lines and collect errors. Keep offsets, not copies of long lines."""
     positions: deque[tuple[int, int]] = deque()
     total = 0
     for start, batch in iter_log_batches(text):
         if keep:
             positions.append((start, total))
-        if errors is not None and len(errors) < 30:
+        if len(errors) < 30:
             for n, line in enumerate(batch, total + 1):
-                if _ERROR_PATTERNS.search(line) and not _ERROR_NOISE.search(line):
+                if _has_error(line) and not _is_error_noise(line):
                     errors.append({"n": n, "text": _display(line)})
                     if len(errors) == 30:
                         break
@@ -131,7 +188,9 @@ def _scan_log(text: str, keep: int, errors: list[dict] | None = None) -> tuple[i
     if not positions:
         return total, iter(())
     start, before = positions[0]
-    return total, islice(iter_log_lines(text, start), max(0, total - keep - before), None)
+    # Reuse the final batch when it already contains the entire tail.
+    lines = iter(batch) if len(positions) == 1 else iter_log_lines(text, start)
+    return total, islice(lines, max(0, total - keep - before), None)
 
 
 def _summary(text: str, tail_count: int) -> dict[str, Any]:
@@ -444,20 +503,26 @@ async def browse_build_logs(
 
 
 def _tail(text: str, count: int, skip_postrun: bool) -> dict[str, Any]:
-    """Retain just the marker search window and the requested lines before it."""
-    lookback = 2000 if skip_postrun else 0
-    total, lines = _scan_log(text, count + lookback)
-    recent: list[str] = []
-    marker = 0
-    base = max(0, total - count - lookback)
-    for n, line in enumerate(lines, base + 1):
-        recent.append(_display(line))
-        if skip_postrun and _RUN_END_MARKER.search(line):
-            marker = n
-    skipped = bool(marker and total > count and total - marker < lookback)
-    end = marker if skipped else total
+    """Count once, retaining offsets for the run tail or the raw tail."""
+    marker = text.rfind(_RUN_END_MARKER) if skip_postrun else -1
+    positions: deque[tuple[int, int]] = deque()
+    total = run_end = 0
+    for offset, size in iter_log_counts(text, marker):
+        positions.append((offset, total))
+        total += size
+        if offset <= marker:
+            run_end = total
+        if total - run_end >= 2_000:
+            run_end = 0
+        while len(positions) > 1 and positions[1][1] <= (run_end or total) - count:
+            positions.popleft()
+
+    skipped = bool(run_end and total > count)
+    end = run_end if skipped else total
     start = max(0, end - count)
-    tail = recent[start - base : end - base]
+    offset, before = positions[0] if positions else (0, 0)
+    lines = islice(iter_log_lines(text, offset), start - before, end - before)
+    tail = [_display(line) for line in lines]
     result: dict[str, Any] = {
         "total_lines": total,
         "tail_from": start + 1,

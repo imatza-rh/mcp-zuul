@@ -326,13 +326,21 @@ _BROAD_ERROR_PATTERN = LogPattern(
 )
 
 
+def _matches_fatal(line: str) -> bool:
+    # Bound the lowercase copy and preserve Unicode IGNORECASE semantics.
+    if len(line) <= 1024 and line.isascii():
+        folded = line.lower()
+        return "fatal:" in folded or "failed!" in folded
+    return _FATAL_PATTERN.search(line) is not None
+
+
 def grep_log_context(
     text: str, *, context_lines: int = 3, pattern: re.Pattern[str] | LogPattern | None = None
 ) -> list[list[dict]]:
     """Return context around the first error lines for automatic diagnosis."""
     return search_log(
         iter_log_lines(text),
-        (pattern or _FATAL_PATTERN).search,
+        pattern.search if pattern is not None else _matches_fatal,
         context=max(0, min(context_lines, 10)),
         limit=15,
         display=lambda line: line[:300],

@@ -333,15 +333,19 @@ def error(msg: str) -> str:
 
 def strip_ansi(text: str) -> str:
     """Remove ANSI escape codes from text."""
+    if "\x1b" not in text:
+        return text
     return _ANSI_RE.sub("", text)
 
 
 _ZUUL_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? \| \S+ \| ")
 
 
-def strip_zuul_timestamp(line: str) -> str:
-    """Strip Zuul log timestamp prefix (e.g. '2026-07-27 21:33:15.213 | host | ')."""
-    return _ZUUL_TS_RE.sub("", line)
+def strip_zuul_timestamp(line: str, *, limit: int | None = None) -> str:
+    """Remove the leading Zuul timestamp and host without copying a discarded suffix."""
+    match = _ZUUL_TS_RE.match(line)
+    start = match.end() if match else 0
+    return line[start:] if limit is None else line[start : start + limit]
 
 
 _ZUUL_URL_RE = re.compile(r"/t/([^/]+)/(build|buildset)/([^/?#]+)")
