@@ -372,19 +372,27 @@ class TestGetChangeStatus:
         assert len(result) == 1
 
     @respx.mock
-    async def test_full_status_error_falls_to_sql(self, mock_ctx):
+    async def test_full_status_error_falls_to_sql(self, mock_ctx, caplog):
         """Non-JSON /status response falls through to SQL instead of crashing."""
         respx.get("https://zuul.example.com/api/tenant/test-tenant/status/change/5555").mock(
             return_value=httpx.Response(200, json=[])
         )
         respx.get("https://zuul.example.com/api/tenant/test-tenant/status").mock(
-            return_value=httpx.Response(200, text="<html>OIDC login</html>")
+            return_value=httpx.Response(200, text="<html>private login detail</html>")
         )
-        respx.get("https://zuul.example.com/api/tenant/test-tenant/buildsets").mock(
-            return_value=httpx.Response(200, json=[])
+        respx.get("https://zuul.example.com/api/tenant/test-tenant/buildsets").respond(
+            json=[{"uuid": "bs-latest"}]
         )
-        result = json.loads(await get_change_status(mock_ctx, "5555"))
+        respx.get("https://zuul.example.com/api/tenant/test-tenant/buildset/bs-latest").respond(
+            json=make_buildset(uuid="bs-latest", pipeline="")
+        )
+        with caplog.at_level("DEBUG", logger="zuul-mcp"):
+            result = json.loads(await get_change_status(mock_ctx, "5555"))
+
         assert result["status"] == "not_in_pipeline"
+        assert result["latest_buildset"]["uuid"] == "bs-latest"
+        assert "Full pipeline status unavailable" in caplog.text
+        assert "private login detail" not in caplog.text
 
     @respx.mock
     async def test_digit_change_not_in_pipeline_skips_to_sql(self, mock_ctx):
