@@ -15,20 +15,19 @@ class _FakeClose:
         self.reason = reason
 
 
-def _make_ws(messages: Sequence[str | bytes], *, block: bool = False) -> AsyncMock:
-    """Create a mock WebSocket that yields messages.
-
-    With block=False (default), the iterator ends after messages — fast tests.
-    With block=True, blocks after messages until timeout fires — tests timeout behavior.
-    """
+def _make_ws(
+    messages: Sequence[str | bytes], *, deadline: asyncio.Timeout | None = None
+) -> AsyncMock:
+    """Yield messages, then optionally block until the stream's real timeout fires."""
     ws = AsyncMock()
     ws.send = AsyncMock()
 
     async def _aiter() -> AsyncIterator[str | bytes]:
         for m in messages:
             yield m
-        if block:
-            await asyncio.sleep(999)
+        if deadline is not None:
+            deadline.reschedule(asyncio.get_running_loop().time())
+            await asyncio.Event().wait()
 
     ws.__aenter__ = AsyncMock(return_value=ws)
     ws.__aexit__ = AsyncMock(return_value=False)
@@ -553,14 +552,21 @@ class TestStreamBuildConsole:
         """The timeout fires to stop reading from a live (blocking) stream."""
         from mcp_zuul.tools._console import stream_build_console
 
-        ws = _make_ws(["x" * 4100 + "\nlive output\n", "y" * 4096, "extra"], block=True)
+        deadline = asyncio.timeout(3)
+        ws = _make_ws(["x" * 4100 + "\nlive output\n", "y" * 4096, "extra"], deadline=deadline)
         mod = _mock_ws_module(connect_rv=ws)
 
-        with patch("mcp_zuul.tools._console._import_websockets", return_value=mod):
+        with (
+            patch("mcp_zuul.tools._console._import_websockets", return_value=mod),
+            patch("mcp_zuul.tools._console.asyncio", wraps=asyncio) as stream_asyncio,
+        ):
+            stream_asyncio.timeout.return_value = deadline
             result = json.loads(
                 await stream_build_console(mock_ctx, uuid="abc123", lines=2, timeout=3)
             )
 
+        stream_asyncio.timeout.assert_called_once_with(3)
+        assert deadline.expired()
         assert result["lines_returned"] == 2
         assert result["total_lines_received"] == 3
         assert result["truncated_lines"] == 2

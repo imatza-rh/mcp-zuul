@@ -6,6 +6,7 @@ via an asyncio.Lock + generation counter.
 """
 
 import asyncio
+import json
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -210,31 +211,36 @@ class TestApiMutateKerberosReauth:
         mock_auth.assert_awaited_once()
 
     @respx.mock
-    async def test_mutate_no_reauth_without_kerberos(self, mock_ctx):
+    async def test_mutate_no_reauth_without_kerberos(self, mock_ctx, retry_sleep):
         """POST 401 without Kerberos raises directly."""
         mock_ctx.request_context.lifespan_context.config.read_only = False
-        respx.post("https://zuul.example.com/api/tenant/test-tenant/enqueue").mock(
+        route = respx.post("https://zuul.example.com/api/tenant/test-tenant/enqueue").mock(
             return_value=httpx.Response(401, text="Unauthorized")
         )
         with pytest.raises(httpx.HTTPStatusError) as exc_info:
             await api_post(mock_ctx, "/tenant/test-tenant/enqueue", {"change": "1"})
         assert exc_info.value.response.status_code == 401
+        assert route.call_count == 1
+        retry_sleep.assert_not_awaited()
 
     @respx.mock
-    async def test_mutate_raises_if_retry_also_401(self, krb_ctx):
+    async def test_mutate_raises_if_retry_also_401(self, krb_ctx, retry_sleep):
         """If POST retry after re-auth also 401, raise."""
-        respx.post("https://zuul.example.com/api/tenant/test-tenant/enqueue").mock(
+        route = respx.post("https://zuul.example.com/api/tenant/test-tenant/enqueue").mock(
             return_value=httpx.Response(401, text="Unauthorized")
         )
         with (
-            patch("mcp_zuul.helpers.kerberos_auth", new_callable=AsyncMock),
+            patch("mcp_zuul.helpers.kerberos_auth", new_callable=AsyncMock) as auth,
             pytest.raises(httpx.HTTPStatusError) as exc_info,
         ):
             await api_post(krb_ctx, "/tenant/test-tenant/enqueue", {"change": "1"})
         assert exc_info.value.response.status_code == 401
+        assert route.call_count == 2
+        auth.assert_awaited_once()
+        retry_sleep.assert_not_awaited()
 
     @respx.mock
-    async def test_mutate_reauth_then_503_retries(self, krb_ctx):
+    async def test_mutate_reauth_then_503_retries(self, krb_ctx, retry_sleep):
         """POST 401 → re-auth → retry → 503 → retry again → 200.
 
         Verifies that 500/503 retry still works after a re-auth cycle.
@@ -247,9 +253,15 @@ class TestApiMutateKerberosReauth:
             # Second loop iteration succeeds
             httpx.Response(200, json={"status": "ok"}),
         ]
-        with patch("mcp_zuul.helpers.kerberos_auth", new_callable=AsyncMock):
+        with patch("mcp_zuul.helpers.kerberos_auth", new_callable=AsyncMock) as auth:
             result = await api_post(krb_ctx, "/tenant/test-tenant/enqueue", {"change": "1"})
         assert result == {"status": "ok"}
+        auth.assert_awaited_once()
+        retry_sleep.assert_awaited_once_with(2)
+        assert route.call_count == 3
+        for attempt in route.calls:
+            assert attempt.request.method == "POST"
+            assert json.loads(attempt.request.content) == {"change": "1"}
 
     @respx.mock
     async def test_mutate_generation_prevents_duplicate_reauth(self, krb_ctx):

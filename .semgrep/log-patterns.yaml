@@ -1,0 +1,27 @@
+rules:
+  - id: zuul-dynamic-python-regex
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Keep Python re patterns static. Use LogPattern for user-supplied
+      searches so MCP requests cannot enable unbounded backtracking.
+    metadata:
+      cwe: CWE-1333
+      references:
+        - https://github.com/imatza-rh/mcp-zuul/issues/47
+    patterns:
+      - pattern-either:
+          - pattern: re.compile($PATTERN, ...)
+          - pattern: re.search($PATTERN, ...)
+          - pattern: re.match($PATTERN, ...)
+          - pattern: re.fullmatch($PATTERN, ...)
+          - pattern: re.findall($PATTERN, ...)
+          - pattern: re.finditer($PATTERN, ...)
+          - pattern: re.split($PATTERN, ...)
+          - pattern: re.sub($PATTERN, ...)
+          - pattern: re.subn($PATTERN, ...)
+          - pattern: re.$FUNC(..., pattern=$PATTERN, ...)
+      - metavariable-pattern:
+          metavariable: $PATTERN
+          patterns:
+            - pattern-not: '"..."'

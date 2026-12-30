@@ -487,9 +487,11 @@ class TestGetChangeStatus:
                 url="https://other-zuul.example.com/t/tenant/status/change/12345",
             )
         )
-        assert "error" in result
-        assert "different Zuul instance" in result["error"]
-        assert "other-zuul.example.com" in result["error"]
+        assert result["error"] == (
+            "URL points to a different Zuul instance (other-zuul.example.com) "
+            "than this server (zuul.example.com). "
+            "Use the MCP server configured for other-zuul.example.com."
+        )
 
     @respx.mock
     async def test_url_strips_comma_sha_from_change_id(self, mock_ctx):
@@ -1130,7 +1132,7 @@ class TestGetChangeStatus:
         assert any("403" in r.message for r in caplog.records if r.levelno >= logging.WARNING)
 
     @respx.mock
-    async def test_not_in_pipeline_5xx_silent(self, mock_ctx, caplog):
+    async def test_not_in_pipeline_5xx_silent(self, mock_ctx, caplog, retry_sleep):
         """5xx HTTP errors should be silently ignored (transient server errors)."""
         import logging
 
@@ -1140,12 +1142,13 @@ class TestGetChangeStatus:
         respx.get("https://zuul.example.com/api/tenant/test-tenant/status").mock(
             return_value=httpx.Response(200, json={"pipelines": []})
         )
-        # api() retries once on 500, so mock both attempts
+        # Return the same 503 on both attempts.
         respx.get("https://zuul.example.com/api/tenant/test-tenant/buildsets").mock(
             return_value=httpx.Response(503, text="Service Unavailable")
         )
         with caplog.at_level(logging.WARNING, logger="zuul-mcp"):
             result = json.loads(await get_change_status(mock_ctx, "94001"))
+        retry_sleep.assert_awaited_once_with(2)
         assert result["status"] == "not_in_pipeline"
         # 5xx should NOT produce a WARNING from the not_in_pipeline handler
         assert not any(

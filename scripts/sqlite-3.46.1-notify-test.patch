@@ -1,0 +1,9 @@
+--- a/src/test_thread.c
++++ b/src/test_thread.c
+@@ -487,5 +487,5 @@
+   if( rc==SQLITE_OK ){
+     pthread_mutex_lock(&un.mutex);
+-    if( !un.fired ){
++    while( !un.fired ){
+       pthread_cond_wait(&un.cond, &un.mutex);
+     }

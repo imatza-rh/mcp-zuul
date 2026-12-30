@@ -1,8 +1,10 @@
 """Tests for helpers, formatters, config, and error handling."""
 
+import asyncio
 import gzip
 import json
 import os
+import ssl
 import time as _time
 from unittest.mock import patch
 
@@ -16,6 +18,7 @@ from mcp_zuul.formatters import fmt_build, fmt_status_item
 from mcp_zuul.helpers import (
     _sanitize_url,
     api,
+    api_delete,
     clean,
     error,
     fetch_log_url,
@@ -217,9 +220,11 @@ class TestResolve:
                 "",
                 "https://sf.internal.com/zuul/t/tenant/build/abc123",
             )
-        msg = str(exc_info.value)
-        assert "sf.internal.com" in msg
-        assert "zuul.example.com" in msg
+        assert str(exc_info.value) == (
+            "URL points to a different Zuul instance (sf.internal.com) "
+            "than this server (zuul.example.com). "
+            "Use the MCP server configured for sf.internal.com."
+        )
 
     def test_uuid_only_bypasses_hostname_check(self):
         from mcp_zuul.tools._common import _resolve
@@ -548,9 +553,10 @@ class TestHandleErrors:
             )
 
         result = json.loads(await failing())
-        assert "404" in result["error"]
-        assert "zuul.example.com" in result["error"]
-        assert "different Zuul" in result["error"]
+        assert result["error"] == (
+            "API returned 404: Build not found (on zuul.example.com — if this resource is "
+            "from a different Zuul instance, use the corresponding MCP server)"
+        )
 
     async def test_non_404_http_error_no_server_hint(self):
         @handle_errors
@@ -856,21 +862,33 @@ class TestFmtStatusItem:
         assert result["jobs"][0]["elapsed"].startswith("2m")
 
 
+async def test_mock_clients_ignore_environment_and_isolate_cookies(mock_ctx, mock_tls):
+    ctx = mock_ctx.request_context.lifespan_context
+    assert mock_tls.verify_mode == ssl.CERT_REQUIRED
+    assert mock_tls.check_hostname
+    assert not ctx.client.trust_env
+    assert not ctx.log_client.trust_env
+    ctx.client.cookies.set("session", "api-only")
+    assert "session" not in ctx.log_client.cookies
+
+
 class TestApiRetry:
     @respx.mock
-    async def test_retries_on_503(self, mock_ctx):
+    async def test_retries_on_503(self, mock_ctx, retry_sleep):
         """503 on first attempt should retry and succeed."""
         route = respx.get("https://zuul.example.com/api/tenants")
         route.side_effect = [
             httpx.Response(503, text="Service Unavailable"),
             httpx.Response(200, json=[{"name": "t1"}]),
         ]
-        result = await api(mock_ctx, "/tenants")
+        result = await api(mock_ctx, "/tenants", params={"limit": 2})
         assert result == [{"name": "t1"}]
         assert route.call_count == 2
+        assert all(c.request.url.params["limit"] == "2" for c in route.calls)
+        retry_sleep.assert_awaited_once_with(2)
 
     @respx.mock
-    async def test_raises_after_two_503s(self, mock_ctx):
+    async def test_raises_after_two_503s(self, mock_ctx, retry_sleep):
         """Two consecutive 503s should raise HTTPStatusError."""
         route = respx.get("https://zuul.example.com/api/tenants")
         route.side_effect = [
@@ -881,9 +899,10 @@ class TestApiRetry:
             await api(mock_ctx, "/tenants")
         assert exc_info.value.response.status_code == 503
         assert route.call_count == 2
+        retry_sleep.assert_awaited_once_with(2)
 
     @respx.mock
-    async def test_retries_on_500(self, mock_ctx):
+    async def test_retries_on_500(self, mock_ctx, retry_sleep):
         """500 on first attempt should retry and succeed."""
         route = respx.get("https://zuul.example.com/api/tenants")
         route.side_effect = [
@@ -893,9 +912,10 @@ class TestApiRetry:
         result = await api(mock_ctx, "/tenants")
         assert result == [{"name": "t1"}]
         assert route.call_count == 2
+        retry_sleep.assert_awaited_once_with(2)
 
     @respx.mock
-    async def test_no_retry_on_other_errors(self, mock_ctx):
+    async def test_no_retry_on_other_errors(self, mock_ctx, retry_sleep):
         """Non-500/503 errors should not trigger a retry."""
         route = respx.get("https://zuul.example.com/api/tenants")
         route.side_effect = [httpx.Response(502, text="Bad Gateway")]
@@ -903,14 +923,33 @@ class TestApiRetry:
             await api(mock_ctx, "/tenants")
         assert exc_info.value.response.status_code == 502
         assert route.call_count == 1
+        retry_sleep.assert_not_awaited()
 
     @respx.mock
-    async def test_success_no_retry(self, mock_ctx):
+    async def test_success_no_retry(self, mock_ctx, retry_sleep):
         """Successful response should not trigger a retry."""
         route = respx.get("https://zuul.example.com/api/tenants")
         route.side_effect = [httpx.Response(200, json=[{"name": "t1"}])]
         result = await api(mock_ctx, "/tenants")
         assert result == [{"name": "t1"}]
+        assert route.call_count == 1
+        retry_sleep.assert_not_awaited()
+
+    @pytest.mark.parametrize("method,request_api", [("GET", api), ("DELETE", api_delete)])
+    @respx.mock
+    async def test_cancel_during_backoff(self, mock_ctx, retry_sleep, method, request_api):
+        """Deliver cancellation during a real, scheduled sleep before the retry."""
+        path = "/tenant/test-tenant/autohold/42"
+        route = respx.request(method, f"https://zuul.example.com/api{path}").respond(503)
+
+        async def sleep_until_cancelled(delay):
+            asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
+            await asyncio.sleep(delay)
+
+        retry_sleep.side_effect = sleep_until_cancelled
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.create_task(request_api(mock_ctx, path))
+        retry_sleep.assert_awaited_once_with(2)
         assert route.call_count == 1
 
 

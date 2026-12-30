@@ -16,3 +16,12 @@ updates:
       patch-and-minor:
         patterns: ["*"]
         update-types: ["patch", "minor"]
+  - package-ecosystem: pip
+    directory: /
+    exclude-paths: ["pyproject.toml"]
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly

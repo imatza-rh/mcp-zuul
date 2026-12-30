@@ -426,22 +426,23 @@ class TestKerberosSSLError:
 
     async def test_non_ssl_connect_error_reraises(self):
         """Non-SSL ConnectError during Kerberos auth should re-raise as-is."""
-        from unittest.mock import AsyncMock, patch
+        from unittest.mock import AsyncMock, MagicMock, patch
 
-        from mcp_zuul.server import lifespan
+        from mcp_zuul.auth import kerberos_auth
         from tests._factories import make_connect_error
 
-        mock_server = AsyncMock()
+        # The retry policy needs the original exception and its cause chain.
+        # TestKerberosRetry covers the outer retry loop and its backoff.
+        client = MagicMock()
+        refused = make_connect_error("Connection refused")
+        client.get = AsyncMock(side_effect=refused)
         with (
-            patch("mcp_zuul.server.Config.from_env") as mock_config,
-            patch("mcp_zuul.server.kerberos_auth") as mock_auth,
+            patch.dict("sys.modules", {"gssapi": MagicMock()}),
+            pytest.raises(httpx.ConnectError) as caught,
         ):
-            self._mock_kerberos_config(mock_config)
-            mock_auth.side_effect = make_connect_error("Connection refused")
-
-            with pytest.raises(httpx.ConnectError, match="Connection refused"):
-                async with lifespan(mock_server):
-                    pass
+            await kerberos_auth(client, "https://zuul.example.com")
+        assert caught.value is refused
+        client.get.assert_awaited_once()
 
 
 # -- Kerberos auth None token guard --
@@ -451,28 +452,21 @@ class TestKerberosNoneTokenGuard:
     async def test_none_token_raises_runtime_error(self):
         from unittest.mock import MagicMock, patch
 
+        from mcp_zuul.auth import kerberos_auth
+
         mock_gssapi = MagicMock()
         mock_ctx = MagicMock()
         mock_ctx.step.return_value = None
         mock_gssapi.SecurityContext.return_value = mock_ctx
         mock_gssapi.Name.return_value = MagicMock()
 
-        with patch.dict("sys.modules", {"gssapi": mock_gssapi}):
-            from importlib import reload
-
-            import mcp_zuul.auth as auth_mod
-
-            reload(auth_mod)
-
-            client = httpx.AsyncClient()
-            # Mock the redirect chain to reach the 401 Negotiate stage
-            with respx.mock:
-                respx.get("https://zuul.example.com/api/tenants").mock(
-                    return_value=httpx.Response(401, headers={"www-authenticate": "Negotiate"})
-                )
+        with patch.dict("sys.modules", {"gssapi": mock_gssapi}), respx.mock:
+            respx.get("https://zuul.example.com/api/tenants").mock(
+                return_value=httpx.Response(401, headers={"www-authenticate": "Negotiate"})
+            )
+            async with httpx.AsyncClient() as client:
                 with pytest.raises(RuntimeError, match="produced no token"):
-                    await auth_mod.kerberos_auth(client, "https://zuul.example.com")
-            await client.aclose()
+                    await kerberos_auth(client, "https://zuul.example.com")
 
 
 # -- list_nodes detail limit --

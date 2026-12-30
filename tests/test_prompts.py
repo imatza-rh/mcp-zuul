@@ -226,7 +226,7 @@ class TestTenantHealth:
         assert '"custom"' in result
 
     @respx.mock
-    async def test_partial_api_failure_still_renders(self, mock_ctx):
+    async def test_partial_api_failure_still_renders(self, mock_ctx, retry_sleep):
         """If one API fails, prompt still renders with available data."""
         respx.get("https://zuul.example.com/api/components").mock(
             return_value=httpx.Response(500, text="Internal Server Error")
@@ -238,6 +238,7 @@ class TestTenantHealth:
             return_value=httpx.Response(200, json=[{"state": "ready"}])
         )
         result = await tenant_health(ctx=mock_ctx)
+        retry_sleep.assert_awaited_once_with(2)
         assert "Config Errors (1)" in result
         assert "Node Pool" in result
         assert '"total": 1' in result

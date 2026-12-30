@@ -396,9 +396,11 @@ class TestGetBuildUrl:
                 url="https://other-zuul.example.com/t/tenant/build/abc123",
             )
         )
-        assert "error" in result
-        assert "different Zuul instance" in result["error"]
-        assert "other-zuul.example.com" in result["error"]
+        assert result["error"] == (
+            "URL points to a different Zuul instance (other-zuul.example.com) "
+            "than this server (zuul.example.com). "
+            "Use the MCP server configured for other-zuul.example.com."
+        )
 
     async def test_invalid_url_returns_error(self, mock_ctx):
         result = json.loads(await get_build(mock_ctx, url="https://example.com/not-a-zuul-url"))
@@ -1777,7 +1779,7 @@ class TestBatchDiagnose:
         assert result["summary"].get("SUCCESS") == 1
 
     @respx.mock
-    async def test_batch_diagnose_handles_errors(self, mock_ctx):
+    async def test_batch_diagnose_handles_errors(self, mock_ctx, retry_sleep):
         """Individual build errors should not fail the batch."""
         respx.get("https://zuul.example.com/api/tenant/test-tenant/build/good-uuid").mock(
             return_value=httpx.Response(200, json=make_build(uuid="good-uuid"))
@@ -1786,6 +1788,7 @@ class TestBatchDiagnose:
             return_value=httpx.Response(500)
         )
         result = json.loads(await batch_diagnose(mock_ctx, uuids=["good-uuid", "bad-uuid"]))
+        retry_sleep.assert_awaited_once_with(2)
         assert result["count"] == 2
         errors = [b for b in result["builds"] if "error" in b]
         assert len(errors) == 1
@@ -2148,7 +2151,7 @@ class TestInvestigateChange:
         assert "latest_failure_diagnosis" not in result
 
     @respx.mock
-    async def test_builds_api_error_reported(self, mock_ctx):
+    async def test_builds_api_error_reported(self, mock_ctx, retry_sleep):
         """When builds API fails, error should be reported in response."""
         respx.get("https://zuul.example.com/api/tenant/test-tenant/builds").mock(
             return_value=httpx.Response(500, text="Internal Server Error")
@@ -2158,12 +2161,13 @@ class TestInvestigateChange:
         )
 
         result = json.loads(await investigate_change(mock_ctx, change="123"))
+        retry_sleep.assert_awaited_once_with(2)
         assert "errors" in result
         assert any("builds:" in e for e in result["errors"])
         assert "builds" not in result  # empty list stripped by clean()
 
     @respx.mock
-    async def test_autoholds_api_error_reported(self, mock_ctx):
+    async def test_autoholds_api_error_reported(self, mock_ctx, retry_sleep):
         """When autoholds API fails, error should be reported but builds still work."""
         builds = [make_build(uuid="b1", result="SUCCESS")]
         respx.get("https://zuul.example.com/api/tenant/test-tenant/builds").mock(
@@ -2174,6 +2178,7 @@ class TestInvestigateChange:
         )
 
         result = json.loads(await investigate_change(mock_ctx, change="123"))
+        retry_sleep.assert_awaited_once_with(2)
         assert len(result["builds"]) == 1
         assert "errors" in result
         assert any("autoholds:" in e for e in result["errors"])
@@ -2217,7 +2222,7 @@ class TestInvestigateChange:
         assert "error" in result
 
     @respx.mock
-    async def test_diagnosis_failure_graceful(self, mock_ctx):
+    async def test_diagnosis_failure_graceful(self, mock_ctx, retry_sleep):
         """When diagnose_build fails, should include error in diagnosis."""
         builds = [make_build(uuid="b1", result="FAILURE")]
         respx.get("https://zuul.example.com/api/tenant/test-tenant/builds").mock(
@@ -2226,12 +2231,12 @@ class TestInvestigateChange:
         respx.get("https://zuul.example.com/api/tenant/test-tenant/autohold").mock(
             return_value=httpx.Response(200, json=[])
         )
-        # diagnose_build will fail because no build detail mock
         respx.get("https://zuul.example.com/api/tenant/test-tenant/build/b1").mock(
             return_value=httpx.Response(500, text="error")
         )
 
         result = json.loads(await investigate_change(mock_ctx, change="123"))
+        retry_sleep.assert_awaited_once_with(2)
         assert "latest_failure_diagnosis" in result
         assert "error" in result["latest_failure_diagnosis"]
 
