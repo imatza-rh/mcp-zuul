@@ -1,0 +1,20 @@
+# Only send build inputs to the builder.
+**
+!pyproject.toml
+!README.md
+!scripts/smoke_install.py
+!src/
+!src/**
+**/__pycache__/
+**/*.py[cod]
+**/.env*
+!scripts/build_sqlite_rpm.sh
+!scripts/sqlite-3.46.1-CVE-2026-159452.patch
+!scripts/sqlite-3.46.1-notify-test.patch
+!scripts/sqlite-3.46.1-test-output.patch
+!scripts/verify_sqlite.sh
+!scripts/build_xml.sh
+!scripts/xml-components.cdx.json
+!scripts/expat/verify.sh
+!scripts/expat/upstream.commit.b64
+!scripts/expat/web-flow.asc

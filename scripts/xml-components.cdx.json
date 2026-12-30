@@ -1,0 +1,22 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "version": 1,
+  "components": [
+    {
+      "type": "library",
+      "name": "libexpat",
+      "description": "GitHub-signed test merge for upstream PR 1616, 2026-12-24 (prerelease)",
+      "version": "2.12.0-dev.6ac34cceb",
+      "purl": "pkg:github/libexpat/libexpat@6ac34cceb359b2db1fd7296cec09c097896cb4b5",
+      "cpe": "cpe:2.3:a:libexpat_project:libexpat:2.12.0:*:*:*:*:*:*:*"
+    },
+    {
+      "type": "library",
+      "name": "CPython XML modules",
+      "cpe": "cpe:2.3:a:python:python:3.12.16:*:*:*:*:*:*:*",
+      "version": "3.12.16",
+      "purl": "pkg:github/python/cpython@v3.12.16"
+    }
+  ]
+}

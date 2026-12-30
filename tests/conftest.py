@@ -1,7 +1,9 @@
 """Shared test fixtures for mcp-zuul integration tests."""
 
+import asyncio
 import concurrent.futures
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -58,15 +60,42 @@ def config():
     )
 
 
+def _record_backoff(monkeypatch, module):
+    """Keep real scheduling points without replacing sleep for other asyncio users."""
+
+    async def yield_once(delay):
+        await asyncio.sleep(0)
+
+    proxy = SimpleNamespace(**vars(asyncio))
+    proxy.sleep = AsyncMock(side_effect=yield_once)
+    monkeypatch.setattr(module, "asyncio", proxy)
+    return proxy.sleep
+
+
 @pytest.fixture
-async def mock_ctx(config):
+def retry_sleep(monkeypatch):
+    from mcp_zuul import helpers
+
+    return _record_backoff(monkeypatch, helpers)
+
+
+@pytest.fixture(scope="session")
+def mock_tls():
+    """Share verified CA roots only. Each mock client keeps its own session."""
+    return httpx.create_ssl_context(trust_env=False)
+
+
+@pytest.fixture
+async def mock_ctx(config, mock_tls):
     """Create a mock MCP Context with AppContext injected."""
     client = httpx.AsyncClient(
         base_url=config.base_url,
         headers={"Accept": "application/json"},
         timeout=config.timeout,
+        verify=mock_tls,
+        trust_env=False,
     )
-    log_client = httpx.AsyncClient(timeout=config.timeout)
+    log_client = httpx.AsyncClient(timeout=config.timeout, verify=mock_tls, trust_env=False)
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
     app_ctx = AppContext(
         client=client, log_client=log_client, config=config, grep_executor=executor

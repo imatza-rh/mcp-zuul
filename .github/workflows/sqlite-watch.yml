@@ -1,0 +1,166 @@
+name: Wolfi SQLite fixes
+
+on:
+  schedule:
+    - cron: "37 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Separate jobs keep simultaneous probes from overwriting matrix outputs.
+jobs:
+  amd64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      status: ${{ steps.probe.outputs.status }}
+      version: ${{ steps.probe.outputs.version }}
+      db: ${{ steps.probe.outputs.db }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Grype
+        run: sh scripts/install_scanner.sh grype
+      - name: Check Wolfi and Grype on AMD64
+        id: probe
+        run: python3 -I scripts/watch_sqlite.py amd64
+
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    outputs:
+      status: ${{ steps.probe.outputs.status }}
+      version: ${{ steps.probe.outputs.version }}
+      db: ${{ steps.probe.outputs.db }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Grype
+        run: sh scripts/install_scanner.sh grype
+      - name: Check Wolfi and Grype on ARM64
+        id: probe
+        run: python3 -I scripts/watch_sqlite.py arm64
+
+  summary:
+    needs: [amd64, arm64]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      version: ${{ steps.decision.outputs.version }}
+    steps:
+      - name: Require matching results on both architectures
+        id: decision
+        env:
+          PROBES: ${{ toJSON(needs) }}
+        shell: python3 -I {0}
+        run: |
+          import json
+          import os
+          import re
+          from datetime import datetime
+
+          jobs = json.loads(os.environ["PROBES"])
+          candidates = {}
+          for cpu in ("amd64", "arm64"):
+              job = jobs[cpu]
+              if job["result"] != "success":
+                  raise SystemExit(f"The {cpu} probe did not succeed.")
+              outputs = job["outputs"]
+              status, version, db = outputs["status"], outputs["version"], outputs["db"]
+              if (
+                  status not in ("ready", "waiting")
+                  or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){2,3}-r[0-9]+", version)
+                  or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|\+00:00)", db)
+              ):
+                  raise SystemExit(f"Invalid {cpu} probe output.")
+              # Check calendar validity, but compare the full timestamp, including nanoseconds.
+              datetime.fromisoformat(db)
+              timestamp = db.removesuffix("Z").removesuffix("+00:00")
+              candidates[cpu] = (version, timestamp) if status == "ready" else None
+
+          if candidates["amd64"] and candidates["amd64"] == candidates["arm64"]:
+              version, _ = candidates["amd64"]
+              message = f"Wolfi SQLite {version} is ready for manual review on AMD64 and ARM64."
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  print(f"version={version}", file=output)
+          else:
+              message = "Waiting for both architectures to confirm the same Wolfi revision and Grype database."
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print(message, "All release checks still apply.", file=summary)
+
+  notify:
+    needs: summary
+    # Scheduled runs use the default branch. Manual runs and forks stay read-only.
+    if: >-
+      github.event_name == 'schedule' && github.repository == 'imatza-rh/mcp-zuul' &&
+      needs.summary.result == 'success' && needs.summary.outputs.version != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    concurrency:
+      group: sqlite-fixes-notification
+      cancel-in-progress: false
+    steps:
+      - name: Notify the maintainer once for this pair of fixes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.summary.outputs.version }}
+        shell: python3 -I {0}
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+
+          version = os.environ["VERSION"]
+          if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){2,3}-r[0-9]+", version):
+              raise ValueError("Invalid SQLite revision")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          endpoint = f"repos/{repo}/issues"
+          marker = "<!-- sqlite-ready:CVE-2026-154739:CVE-2026-154740 -->"
+          title = "Review Wolfi SQLite fixes for CVE-2026-154739 and CVE-2026-154740"
+
+          def api(*args, payload=None):
+              result = subprocess.run(
+                  ["gh", "api", *args], capture_output=True, text=True, check=True,
+                  input=json.dumps(payload) if payload else None,
+              )
+              return json.loads(result.stdout)
+
+          # List directly to avoid search indexing delays. Closure acknowledges the alert.
+          pages = api("--paginate", "--slurp", endpoint + "?state=all&per_page=100")
+          if not isinstance(pages, list) or not pages or not all(isinstance(p, list) for p in pages):
+              raise ValueError("Incomplete issue listing")
+
+          def is_alert(issue):
+              if "pull_request" in issue or issue["user"] is None:
+                  return False
+              return issue["user"]["login"] == "github-actions[bot]" and (
+                  marker in (issue["body"] or "") or issue["title"] == title
+              )
+
+          existing = next((i for page in pages for i in page if is_alert(i)), None)
+          if existing is None:
+              run = os.environ["GITHUB_RUN_ID"]
+              attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+              url = f"https://github.com/{repo}/actions/runs/{run}/attempts/{attempt}"
+              body = (
+                  f"{marker}\n\n@imatza-rh, [the AMD64 and ARM64 checks]({url}) confirmed both "
+                  f"fixes in `sqlite-libs {version}` with Wolfi and Grype.\n\n"
+                  "Wolfi is ready for a runtime review. All release checks still apply."
+              )
+              existing = api(
+                  "--method", "POST", endpoint, "--input", "-", payload={"title": title, "body": body}
+              )
+
+          number = existing["number"]
+          if type(number) is not int or number <= 0:
+              raise ValueError("Invalid notification issue number")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print(f"[SQLite review #{number}](https://github.com/{repo}/issues/{number})", file=summary)

@@ -5,6 +5,25 @@ import pytest
 from mcp_zuul.parsers import _BROAD_ERROR_PATTERN, grep_log_context
 
 
+def test_legacy_parser_exports_share_the_current_implementations():
+    from mcp_zuul import parsers, tools
+
+    for name in (
+        "smart_truncate",
+        "extract_inner_recap",
+        "parse_rescued_count",
+        "extract_errors",
+        "extract_inner_failures",
+        "parse_playbooks",
+        "grep_log_context",
+    ):
+        assert getattr(parsers, f"_{name}") is getattr(parsers, name)
+
+    assert tools._smart_truncate is parsers.smart_truncate
+    assert tools._extract_inner_recap is parsers.extract_inner_recap
+    assert tools._parse_playbooks is parsers.parse_playbooks
+
+
 class TestBroadErrorPattern:
     """_BROAD_ERROR_PATTERN must match real CI errors and reject config noise."""
 

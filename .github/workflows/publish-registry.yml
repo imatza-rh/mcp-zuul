@@ -5,23 +5,35 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
   publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: server.json
+          sparse-checkout-cone-mode: false
 
-      - name: Download mcp-publisher
+      - name: Verify the publisher before requesting an OIDC token
+        working-directory: ${{ runner.temp }}
         env:
           MCP_PUBLISHER_VERSION: "v1.7.8"
+          MCP_PUBLISHER_SHA256: "48230dbec85bd88a0d42977ef533cddda23235f0db4331b9263ce53b432cb75c"
         run: |
-          curl -sfL "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz" | tar xz
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --output publisher.tar.gz "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz"
+          echo "$MCP_PUBLISHER_SHA256  publisher.tar.gz" | sha256sum --check -
+          tar -xzf publisher.tar.gz mcp-publisher
           chmod +x mcp-publisher
 
       - name: Login via GitHub OIDC
-        run: ./mcp-publisher login github-oidc
+        run: '"$RUNNER_TEMP/mcp-publisher" login github-oidc'
 
       - name: Publish server.json
-        run: ./mcp-publisher publish
+        run: '"$RUNNER_TEMP/mcp-publisher" publish'

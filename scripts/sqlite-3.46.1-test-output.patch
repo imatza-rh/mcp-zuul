@@ -1,0 +1,7 @@
+--- a/test/tester.tcl
++++ b/test/tester.tcl
+@@ -1585,2 +1585,4 @@
+     set col ""
++    # VCheck P4 is not text. Keep it out of the EXPLAIN test log.
++    if {$opcode eq "VCheck"} {set p4 "<vtab>"}
+     catch { set col $color($opcode) }

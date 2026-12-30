@@ -50,11 +50,12 @@ class TestListTenants:
         assert result[0]["projects"] == 10
 
     @respx.mock
-    async def test_api_error_returns_error_json(self, mock_ctx):
+    async def test_api_error_returns_error_json(self, mock_ctx, retry_sleep):
         respx.get("https://zuul.example.com/api/tenants").mock(
             return_value=httpx.Response(500, text="Internal Server Error")
         )
         result = json.loads(await list_tenants(mock_ctx))
+        retry_sleep.assert_awaited_once_with(2)
         assert "error" in result
         assert "500" in result["error"]
 
@@ -874,8 +875,7 @@ class TestListImages:
 class TestGetBadge:
     async def test_returns_badge_url(self, mock_ctx):
         result = json.loads(await get_badge(mock_ctx, project="org/repo", pipeline="check"))
-        assert "badge_url" in result
-        assert "zuul.example.com" in result["badge_url"]
+        assert result["badge_url"] == "https://zuul.example.com/tenant/test-tenant/badge"
         assert result["params"]["project"] == "org/repo"
         assert "embed_markdown" in result
         assert "![CI]" in result["embed_markdown"]

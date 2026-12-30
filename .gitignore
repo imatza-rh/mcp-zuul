@@ -6,6 +6,7 @@ build/
 .venv/
 .env
 .claude/
+.hypothesis/
 .coverage
 coverage.xml
 site/
