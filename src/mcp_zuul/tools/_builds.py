@@ -5,7 +5,6 @@ import json
 import re
 from typing import Any
 
-import httpx
 from mcp.server.mcpserver import Context
 
 from ..classifier import Classification, classify_failure, determine_failure_phase
@@ -16,7 +15,6 @@ from ..helpers import (
     app,
     clean,
     error,
-    fetch_log_url,
     pick_client,
     safepath,
     stream_log,
@@ -61,6 +59,17 @@ _DIAGNOSABLE = frozenset(
 
 
 _CONFIDENCE_RANK = {"low": 1, "medium": 2, "high": 3}
+
+
+async def _diagnostic_log(ctx: Context, log_url: str) -> tuple[str | None, list[list[dict]], bool]:
+    """Collect text evidence without blocking other tools during the line scan."""
+    try:
+        content, truncated = await stream_log(app(ctx), log_url.rstrip("/") + "/job-output.txt")
+    except Exception:
+        # Text logs are optional. Preserve structured evidence if unavailable.
+        return None, [], False
+    text = strip_ansi(content.decode("utf-8", errors="replace"))
+    return text, await asyncio.to_thread(grep_log_context, text), truncated
 
 
 def _reflect_on_diagnosis(
@@ -368,12 +377,7 @@ async def get_build_failures(
         )
 
     # Structured parsing failed - fall back to text log grep
-    log_context: list[list[dict]] = []
-    try:
-        log_bytes, _truncated = await stream_log(app(ctx), log_url.rstrip("/") + "/job-output.txt")
-        log_context = grep_log_context(strip_ansi(log_bytes.decode("utf-8", errors="replace")))
-    except Exception:
-        pass
+    _, log_context, log_truncated = await _diagnostic_log(ctx, log_url)
 
     return json.dumps(
         clean(
@@ -384,6 +388,7 @@ async def get_build_failures(
                 "duration": build.get("duration"),
                 **ref_meta,
                 "json_fallback": True,
+                "log_truncated": log_truncated or None,
                 "failed_tasks": failed_tasks,
                 "log_context": log_context or None,
                 "message": _fallback_message(result, bool(log_context)),
@@ -439,13 +444,6 @@ async def diagnose_build(
         return _no_log_url_error(build, uuid)
 
     # --- 1+2. Fetch structured failures and text log in parallel ---
-    async def _fetch_log_text() -> tuple[str | None, bool]:
-        try:
-            log_bytes, trunc = await stream_log(app(ctx), log_url.rstrip("/") + "/job-output.txt")
-            return strip_ansi(log_bytes.decode("utf-8", errors="replace")), trunc
-        except Exception:
-            return None, False
-
     async def _check_fetch_output_log() -> bool:
         try:
             a = app(ctx)
@@ -455,14 +453,13 @@ async def diagnose_build(
         except Exception:
             return False
 
-    coros: list = [_fetch_job_output(ctx, log_url), _fetch_log_text()]
+    coros: list = [_fetch_job_output(ctx, log_url), _diagnostic_log(ctx, log_url)]
     if not brief:
         coros.append(_check_fetch_output_log())
     results = await asyncio.gather(*coros)
     (playbooks, failed_tasks, _json_ok) = results[0]
-    (log_text, log_truncated) = results[1]
+    log_text, log_context, log_truncated = results[1]
     has_fetch_log = results[2] if len(results) > 2 else False
-    log_context = grep_log_context(log_text) if log_text else []
 
     # --- 3. Classify the failure and determine phase ---
     classification: Classification | None = None
@@ -485,12 +482,12 @@ async def diagnose_build(
 
     # --- 4. Reflection: second-pass investigation for inconclusive results ---
     reflection: dict | None = None
-    needs_reflection = classification and (
+    if classification is not None and (
         classification.category == "UNKNOWN" or classification.confidence in ("low", "medium")
-    )
-    if needs_reflection:
-        classification, reflection = _reflect_on_diagnosis(
-            classification,  # type: ignore[arg-type]
+    ):
+        classification, reflection = await asyncio.to_thread(
+            _reflect_on_diagnosis,
+            classification,
             build_result=result,
             log_text=log_text,
             failed_tasks=failed_tasks,
@@ -514,6 +511,7 @@ async def diagnose_build(
             "job": build.get("job_name", ""),
             "result": result,
             "log_url": log_url,
+            "log_truncated": log_truncated or None,
             "duration": build.get("duration"),
             "failure_phase": failure_phase,
             "run_phase_passed": run_phase_passed,
@@ -664,7 +662,7 @@ async def diagnose_and_test(
         url: Zuul build URL (alternative to uuid + tenant)
         brief: Brief diagnosis (default true). Set false for full failure details.
     """
-    from ._tests import _MAX_XML_BYTES, _find_test_xmls, _parse_junit_xml
+    from ._tests import _load_test_results
 
     uuid, t = _resolve(ctx, uuid, tenant, url, "build")
     build = await api(ctx, f"/tenant/{safepath(t)}/build/{safepath(uuid)}")
@@ -688,65 +686,20 @@ async def diagnose_and_test(
 
     # --- Parallel: fetch job-output + test manifest ---
     async def _fetch_tests() -> dict:
-        manifest_resp = await fetch_log_url(a, f"{base}/zuul-manifest.json")
-        xml_paths: list[str] = []
-        if manifest_resp.status_code == 200:
-            try:
-                manifest = manifest_resp.json()
-                xml_paths = _find_test_xmls(manifest.get("tree", []))
-            except Exception:
-                pass
-        if not xml_paths:
-            return {"status": "no_tests"}
-        sem = asyncio.Semaphore(5)
-
-        async def _fetch_xml(path: str) -> tuple[str, httpx.Response | None]:
-            async with sem:
-                try:
-                    return path, await fetch_log_url(a, f"{base}/{path}")
-                except Exception:
-                    return path, None
-
-        xml_results = await asyncio.gather(*[_fetch_xml(p) for p in xml_paths[:10]])
-        suites = []
-        for xml_path, xml_resp in xml_results:
-            if xml_resp is None or xml_resp.status_code != 200:
-                continue
-            content = xml_resp.content[:_MAX_XML_BYTES].decode("utf-8", errors="replace")
-            parsed = _parse_junit_xml(content, xml_path)
-            if parsed:
-                suites.append(parsed)
-        if not suites:
-            return {"status": "no_tests"}
-        totals = {"tests": 0, "passed": 0, "skipped": 0, "failed": 0, "errored": 0}
-        for s in suites:
-            for k in totals:
-                totals[k] += s.get(k, 0)
-        failed_suites = [s for s in suites if s.get("failed", 0) > 0 or s.get("errored", 0) > 0]
-        if not failed_suites:
-            return {"status": "all_passed", "suite_count": len(suites), "totals": totals}
-        return {
-            "status": "has_failures",
-            "suite_count": len(suites),
-            "totals": totals,
-            "failed_suites": failed_suites,
-        }
-
-    async def _fetch_log_context() -> tuple[list[list[dict]], bool]:
-        try:
-            log_bytes, trunc = await stream_log(a, base + "/job-output.txt")
-            return grep_log_context(strip_ansi(log_bytes.decode("utf-8", errors="replace"))), trunc
-        except Exception:
-            return [], False
+        data = await _load_test_results(a, base)
+        failed = [s for s in data.pop("test_suites", []) if s["failed"] or s["errored"]]
+        if failed:
+            data["failed_suites"] = failed
+        return data
 
     (
         (playbooks, failed_tasks, _json_ok),
         test_data,
-        (log_context, _log_truncated),
+        (_, log_context, log_truncated),
     ) = await asyncio.gather(
         _fetch_job_output(ctx, log_url),
         _fetch_tests(),
-        _fetch_log_context(),
+        _diagnostic_log(ctx, log_url),
     )
 
     # --- Build diagnosis ---
@@ -770,6 +723,7 @@ async def diagnose_and_test(
         "job": build.get("job_name", ""),
         "result": result,
         "log_url": log_url,
+        "log_truncated": log_truncated or None,
         "duration": build.get("duration"),
         "failure_phase": failure_phase,
         "run_phase_passed": run_phase_passed,

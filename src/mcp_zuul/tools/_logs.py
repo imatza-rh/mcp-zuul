@@ -1,8 +1,15 @@
 """Log reading and browsing tools."""
 
 import asyncio
+import contextlib
 import json
+import logging
 import re
+from collections import deque
+from collections.abc import Iterator
+from io import StringIO
+from itertools import islice
+from time import monotonic
 from typing import Any
 from urllib.parse import unquote, urlparse
 
@@ -22,6 +29,7 @@ from ..helpers import (
     strip_ansi,
     strip_zuul_timestamp,
 )
+from ..log_search import LogPattern, iter_log_batches, iter_log_lines, search_log
 from ..server import mcp
 from ._common import (
     _ERROR_NOISE,
@@ -36,24 +44,128 @@ from ._common import (
     _validate_log_url,
 )
 
-# Detect nested quantifiers that cause catastrophic backtracking (ReDoS).
-# Matches patterns like (x+)+, (x*)+, (x+)*, (x{2,})+ etc.
+log = logging.getLogger("zuul-mcp")
+
+_MAX_GREP_LENGTH = 512
+_GREP_TIMEOUT = 10.0
+# Preserve the existing rejection of common nested quantifiers.
 _NESTED_QUANTIFIER_RE = re.compile(r"[+*}\?]\)?[+*{]")
 
 
+_MAX_TAIL_LINES = 500
+_MAX_DIRECTORY_ENTRIES = 500
+_HREF = re.compile(r'href="([^"?][^"]*)"')
+
+
+def _display(line: str) -> str:
+    return strip_zuul_timestamp(line)[:500]
+
+
+def _grep_lines(
+    text: str, grep: str, deadline: float, filter_noise: bool, limit: int, context: int
+) -> dict[str, Any]:
+    pattern = LogPattern(grep)
+    query = grep.lower()
+    ignore_noise = filter_noise and "retrying" not in query and "failed=0" not in query
+
+    def matches(line: str) -> bool:
+        # Cancelling the asyncio future alone cannot stop a running worker.
+        if monotonic() >= deadline:
+            raise TimeoutError
+        return pattern.search(line[:1000])
+
+    result = search_log(
+        iter_log_lines(text),
+        matches,
+        context=context,
+        limit=limit,
+        display=_display,
+        ignore=_ERROR_NOISE.search if ignore_noise else None,
+    )
+    output: dict[str, Any] = {
+        "total_lines": result.total_lines,
+        "grep": grep,
+        "matched": result.matched,
+    }
+    if context and result.matched:
+        output["blocks"] = result.blocks
+    else:
+        output["lines"] = [
+            {"n": row["n"], "text": row["text"]} for block in result.blocks for row in block
+        ]
+    if result.matched > limit:
+        output["truncated_matches"] = result.matched - limit
+    if result.filtered:
+        output["noise_filtered"] = result.filtered
+    return output
+
+
+def _page(text: str, offset: int, end_line: int = 0) -> dict[str, Any]:
+    """Read at most one page. Offset is zero-based, end_line is one-based inclusive."""
+    stop = min(offset + _MAX_LOG_LINES, end_line) if end_line > 0 else offset + _MAX_LOG_LINES
+    page: list[str] = []
+    total = 0
+    for _, batch in iter_log_batches(text):
+        if total < stop and total + len(batch) > offset:
+            page.extend(line[:500] for line in batch[max(0, offset - total) : stop - total])
+        total += len(batch)
+    return {"total_lines": total, "count": len(page), "lines": page, "has_more": stop < total}
+
+
+def _scan_log(text: str, keep: int, errors: list[dict] | None = None) -> tuple[int, Iterator[str]]:
+    """Count lines, optionally collecting errors. Keep offsets, not copies of long lines."""
+    positions: deque[tuple[int, int]] = deque()
+    total = 0
+    for start, batch in iter_log_batches(text):
+        if keep:
+            positions.append((start, total))
+        if errors is not None and len(errors) < 30:
+            for n, line in enumerate(batch, total + 1):
+                if _ERROR_PATTERNS.search(line) and not _ERROR_NOISE.search(line):
+                    errors.append({"n": n, "text": _display(line)})
+                    if len(errors) == 30:
+                        break
+        total += len(batch)
+        while len(positions) > 1 and positions[1][1] <= total - keep:
+            positions.popleft()
+    if not positions:
+        return total, iter(())
+    start, before = positions[0]
+    return total, islice(iter_log_lines(text, start), max(0, total - keep - before), None)
+
+
+def _summary(text: str, tail_count: int) -> dict[str, Any]:
+    errors: list[dict] = []
+    total, tail = _scan_log(text, tail_count, errors)
+    result: dict[str, Any] = {"total_lines": total, "error_lines": errors}
+    if tail_count:
+        result["tail"] = [_display(line) for line in tail]
+    else:
+        result["error_count"] = len(errors)
+    return result
+
+
+def _directory_entries(html: str, limit: int) -> tuple[list[str], bool]:
+    entries: list[str] = []
+    for link in _HREF.finditer(html):
+        name = link.group(1)
+        if name.startswith(("/", "http")) or name == "../":
+            continue
+        if len(entries) == limit:
+            return entries, True
+        entries.append(name)
+    return entries, False
+
+
 async def _list_log_entries(a: AppContext, log_url: str) -> list[str]:
-    """Best-effort directory listing for error messages."""
+    """Best-effort, short directory hint for a missing file."""
     try:
-        resp = await fetch_log_url(a, log_url)
+        resp = await fetch_log_url(a, log_url, max_bytes=_MAX_FILE_BYTES)
         if resp.status_code == 200 and "text/html" in resp.headers.get("content-type", ""):
-            entries = re.findall(r'href="([^"?][^"]*)"', resp.text)
-            return [
-                e
-                for e in entries
-                if not e.startswith("/") and not e.startswith("http") and e != "../"
-            ]
+            entries, _ = _directory_entries(resp.text, 10)
+            return [name[:200] for name in entries]
     except Exception:
-        pass
+        log.debug("Could not fetch directory hint for missing log")
     return []
 
 
@@ -70,25 +182,22 @@ async def _stream_log_with_fallback(
 
     Returns (content_bytes, truncated_bool).
     """
-    found = False
+    download = None
     try:
-        log_bytes, truncated = await stream_log(a, url)
-        found = True
+        download = await stream_log(a, url)
     except FileNotFoundError:
         if not log_name.endswith(".gz"):
-            try:
-                log_bytes, truncated = await stream_log(a, url + ".gz")
-                found = True
-            except FileNotFoundError:
-                pass
-    if not found:
+            with contextlib.suppress(FileNotFoundError):
+                download = await stream_log(a, url + ".gz")
+    if download is None:
         available = await _list_log_entries(a, log_url) if log_url else []
         # @handle_errors wraps FileNotFoundError as "Log file not found at {e}",
         # so pass just the name + hint, not a full sentence.
         msg = log_name
         if available:
-            msg += f". Available: {', '.join(available[:10])}"
+            msg += f". Available: {', '.join(available)}"
         raise FileNotFoundError(msg)
+    log_bytes, truncated = download
     try:
         log_bytes, gz_truncated = _decompress_gzip(log_bytes)
     except ValueError:
@@ -117,24 +226,27 @@ async def get_build_log(
     max_matches: int = 50,
     filter_noise: bool = True,
 ) -> str:
-    """Read, search, and navigate build log files with grep, line ranges, and error summary.
+    """Read or search a build log. Line ranges take priority over grep, then mode.
 
     Args:
         uuid: Build UUID
         tenant: Tenant (default from env)
         log_name: Log file to read (default "job-output.txt")
         mode: "summary" (tail + errors), "errors" (errors only, no tail), or "full" (paginated)
-        lines: For summary: tail count (default 50). For full: offset start line.
-        start_line: Read from this line (1-based, overrides mode with end_line)
-        end_line: Read up to this line (1-based, inclusive)
-        grep: Regex to filter lines (overrides mode). Use | for OR.
+        lines: Summary tail size (default 50, max 500) or full-mode offset (zero-based)
+        start_line: First line (1-based)
+        end_line: Last line (inclusive, up to 200 lines per page)
+        grep: Case-insensitive Rust regex (max 512 characters) on the first 1000
+              characters per line. Use | for OR. No lookaround or backreferences.
         context: Lines of context around grep matches (default 0, max 10)
         url: Zuul build URL (alternative to uuid + tenant)
-        direct_log_url: Log URL from a prior get_build/diagnose_build call.
-                        Skips the build metadata fetch when provided.
+        direct_log_url: Prior build's log URL to skip the metadata request
         max_matches: Max grep matches to return (default 50, max 200)
         filter_noise: Filter out noise lines (failed=0, RETRYING) from grep results (default true)
     """
+    if start_line <= 0 and len(grep) > _MAX_GREP_LENGTH:
+        return error(f"Invalid regex: grep must be at most {_MAX_GREP_LENGTH} characters")
+
     log_url: str = ""
     if direct_log_url:
         _validate_log_url(direct_log_url)
@@ -155,186 +267,59 @@ async def get_build_log(
     a = app(ctx)
     log_bytes, truncated = await _stream_log_with_fallback(a, txt_url, log_name, log_url)
     raw = strip_ansi(log_bytes.decode("utf-8", errors="replace"))
-    all_lines = raw.splitlines()
-    total = len(all_lines)
-
-    # Line range mode (start_line/end_line)
     if start_line > 0:
-        if start_line > total:
-            return error(f"start_line {start_line} exceeds total {total} lines")
         if end_line > 0 and end_line < start_line:
             return error(f"end_line {end_line} is before start_line {start_line}")
-        s = start_line - 1  # convert to 0-based
-        e = (end_line if end_line > 0 else start_line + _MAX_LOG_LINES) - 1
-        e = min(e, total - 1)
-        chunk_lines = all_lines[s : e + 1]
-        result_dict: dict[str, Any] = {
-            "total_lines": total,
-            "log_url": txt_url,
-            "start_line": start_line,
-            "end_line": e + 1,
-            "count": len(chunk_lines),
-            "lines": [{"n": s + i + 1, "text": line[:500]} for i, line in enumerate(chunk_lines)],
-        }
-        if truncated:
-            result_dict["truncated"] = True
-        return json.dumps(result_dict)
-
-    # Grep mode
-    grep_note = ""
-    if grep:
-        # Auto-fix common shell-grep-to-python-regex mistake: \| -> |
+        result = await asyncio.to_thread(_page, raw, start_line - 1, end_line)
+        total = result["total_lines"]
+        if start_line > total:
+            return error(f"start_line {start_line} exceeds total {total} lines")
+        result["start_line"] = start_line
+        result["end_line"] = start_line + result["count"] - 1
+        result["lines"] = [
+            {"n": n, "text": line} for n, line in enumerate(result["lines"], start_line)
+        ]
+    elif grep:
+        original = grep
         if r"\|" in grep and "|" not in grep.replace(r"\|", ""):
-            original = grep
             grep = grep.replace(r"\|", "|")
-            grep_note = f"Pattern auto-corrected from shell grep syntax: {original!r} -> {grep!r}"
         if _NESTED_QUANTIFIER_RE.search(grep):
             return error("Regex rejected: nested quantifiers can cause catastrophic backtracking")
         try:
-            pat = re.compile(grep, re.IGNORECASE)
-        except re.error as e:
-            return error(f"Invalid regex: {e}")
-        try:
-            # Truncate lines before matching to bound regex backtracking time.
-            # Without this, pathological patterns (e.g. "(a+)+b") on long lines
-            # could keep the thread pool worker busy indefinitely — the
-            # asyncio.wait_for timeout cancels the await but not the thread.
-            matched = await asyncio.wait_for(
+            result = await asyncio.wait_for(
                 asyncio.get_running_loop().run_in_executor(
                     a.grep_executor,
-                    lambda: [
-                        (i + 1, line) for i, line in enumerate(all_lines) if pat.search(line[:1000])
-                    ],
+                    _grep_lines,
+                    raw,
+                    grep,
+                    monotonic() + _GREP_TIMEOUT,
+                    filter_noise,
+                    max(1, min(max_matches, 200)),
+                    max(0, min(context, 10)),
                 ),
-                timeout=10.0,
+                timeout=_GREP_TIMEOUT,
             )
         except TimeoutError:
             return error("Regex search timed out (pattern may be too complex)")
-        # Post-filter noise lines (failed=0, RETRYING) on main thread.
-        # Skip filtering when the grep pattern explicitly targets noise
-        # tokens — otherwise we'd silently remove what the user asked for.
-        raw_count = len(matched)
-        _NOISE_WORDS = ("retrying", "failed=0")
-        g = grep.lower()
-        grep_targets_noise = any(w in g for w in _NOISE_WORDS)
-        if filter_noise and not grep_targets_noise:
-            matched = [(n, t) for n, t in matched if not _ERROR_NOISE.search(t)]
-        max_m = max(1, min(max_matches, 200))
-        # Build O(1) match set for context output — avoids re-running the
-        # user-supplied regex on the main asyncio thread (ReDoS protection).
-        match_set: set[int] = {n - 1 for n, _ in matched}  # 1-based -> 0-based
-        ctx_n = max(0, min(context, 10))
-        if ctx_n > 0 and matched:
-            # Build merged context blocks — deduplicate overlapping ranges
-            ranges: list[tuple[int, int]] = []
-            for n, _text in matched[:max_m]:
-                start = max(0, n - 1 - ctx_n)
-                end = min(total, n + ctx_n)
-                if ranges and start <= ranges[-1][1]:
-                    ranges[-1] = (ranges[-1][0], max(ranges[-1][1], end))
-                else:
-                    ranges.append((start, end))
-            blocks = []
-            for start, end in ranges:
-                block = [
-                    {
-                        "n": i + 1,
-                        "text": strip_zuul_timestamp(all_lines[i])[:500],
-                        "match": i in match_set,
-                    }
-                    for i in range(start, end)
-                ]
-                blocks.append(block)
-            result_dict = {
-                "total_lines": total,
-                "log_url": txt_url,
-                "grep": grep,
-                "matched": len(matched),
-                "blocks": blocks,
-            }
-            if len(matched) > max_m:
-                result_dict["truncated_matches"] = len(matched) - max_m
-            if raw_count != len(matched):
-                result_dict["noise_filtered"] = raw_count - len(matched)
-            if grep_note:
-                result_dict["grep_note"] = grep_note
-            return json.dumps(result_dict)
-        capped = matched[:max_m]
-        result_dict = {
-            "total_lines": total,
-            "log_url": txt_url,
-            "grep": grep,
-            "matched": len(matched),
-            "lines": [{"n": n, "text": strip_zuul_timestamp(text)[:500]} for n, text in capped],
-        }
-        if len(matched) > max_m:
-            result_dict["truncated_matches"] = len(matched) - max_m
-        if raw_count != len(matched):
-            result_dict["noise_filtered"] = raw_count - len(matched)
-        if grep_note:
-            result_dict["grep_note"] = grep_note
-        return json.dumps(result_dict)
-
-    # Errors-only mode — just error lines, no tail
-    if mode == "errors":
-        errors: list[tuple[int, str]] = []
-        for i, line in enumerate(all_lines):
-            if _ERROR_PATTERNS.search(line) and not _ERROR_NOISE.search(line) and len(errors) < 30:
-                errors.append((i + 1, line))
-        err_result = {
-            "total_lines": total,
-            "log_url": txt_url,
-            "error_count": len(errors),
-            "error_lines": [{"n": n, "text": strip_zuul_timestamp(t)[:500]} for n, t in errors]
-            or None,
-        }
-        if truncated:
-            err_result["truncated"] = True
-        return json.dumps(clean(err_result))
-
-    # Summary mode — single pass for both errors and tail
-    if mode == "summary":
-        tail_n = max(1, lines) if lines else 50
-        tail_start = max(0, total - tail_n)
-        sum_errors: list[tuple[int, str]] = []
-        tail: list[str] = []
-        for i, line in enumerate(all_lines):
-            if (
-                _ERROR_PATTERNS.search(line)
-                and not _ERROR_NOISE.search(line)
-                and len(sum_errors) < 30
-            ):
-                sum_errors.append((i + 1, line))
-            if i >= tail_start:
-                tail.append(line)
-        return json.dumps(
-            clean(
-                {
-                    "total_lines": total,
-                    "log_url": txt_url,
-                    "job": build.get("job_name", "") or None,
-                    "result": build.get("result", "") or None,
-                    "error_lines": [
-                        {"n": n, "text": strip_zuul_timestamp(t)[:500]} for n, t in sum_errors
-                    ],
-                    "tail": [strip_zuul_timestamp(line)[:500] for line in tail],
-                }
+        if original != grep:
+            result["grep_note"] = (
+                f"Pattern auto-corrected from shell grep syntax: {original!r} -> {grep!r}"
             )
-        )
+    elif mode in ("summary", "errors"):
+        tail_count = max(1, min(lines or 50, _MAX_TAIL_LINES)) if mode == "summary" else 0
+        result = await asyncio.to_thread(_summary, raw, tail_count)
+        if mode == "summary":
+            result.update(job=build.get("job_name"), result=build.get("result"))
+        result = clean(result)
+    else:
+        offset = max(0, lines)
+        result = await asyncio.to_thread(_page, raw, offset)
+        result["offset"] = offset
 
-    # Full mode (paginated)
-    offset = max(0, lines)
-    chunk_lines = all_lines[offset : offset + _MAX_LOG_LINES]
-    return json.dumps(
-        {
-            "total_lines": total,
-            "log_url": txt_url,
-            "offset": offset,
-            "count": len(chunk_lines),
-            "has_more": offset + len(chunk_lines) < total,
-            "lines": [line[:500] for line in chunk_lines],
-        }
-    )
+    result["log_url"] = txt_url
+    if truncated:
+        result["truncated"] = True
+    return json.dumps(result)
 
 
 @mcp.tool(title="Browse Log Files", annotations=_READ_ONLY)
@@ -348,11 +333,8 @@ async def browse_build_logs(
     max_lines: int = 0,
     direct_log_url: str = "",
 ) -> str:
-    """Browse or fetch files from a build's log directory.
-
-    Without path: lists top-level. With trailing '/': lists subdirectory.
-    With file path: fetches content (max 512KB). For filtered reads,
-    use get_build_log with grep instead.
+    """List up to 500 entries or fetch a file (max 512 KiB).
+    Omit path for the root. End directory paths with /. Use get_build_log for grep.
 
     Args:
         uuid: Build UUID
@@ -402,15 +384,16 @@ async def browse_build_logs(
             # Check if fetch-output.log exists (post-run log capture output)
             try:
                 fetch_url = log_url.rstrip("/") + "/fetch-output.log"
-                fetch_resp = await fetch_log_url(a, fetch_url)
+                fetch_resp = await fetch_log_url(a, fetch_url, max_bytes=1)
                 if fetch_resp.status_code == 200:
                     msg += ". fetch-output.log is available — use browse_build_logs(path='fetch-output.log') to check post-run failures"
             except Exception:
-                pass
+                log.debug("Could not check availability of fetch-output.log")
             return error(msg)
         return error(f"Not found: {display_path}")
     resp.raise_for_status()
 
+    download_truncated = resp.extensions.get("truncated", False)
     content_type = resp.headers.get("content-type", "")
 
     # Directory listing (Apache/nginx index page).
@@ -419,18 +402,11 @@ async def browse_build_logs(
     # still holds the user's original input without trailing slash).
     has_ext = bool(re.search(r"\.\w{1,10}$", path))
     if "text/html" in content_type and (not path or path.endswith("/") or not has_ext):
-        entries = re.findall(r'href="([^"?][^"]*)"', resp.text)
-        # Filter out parent directory, absolute links, and traversal entries
-        entries = [
-            e for e in entries if not e.startswith("/") and not e.startswith("http") and e != "../"
-        ]
-        return json.dumps(
-            {
-                "log_url": target_url,
-                "path": path or "/",
-                "entries": entries,
-            }
-        )
+        entries, more = _directory_entries(resp.text, _MAX_DIRECTORY_ENTRIES)
+        listing: dict[str, Any] = {"log_url": target_url, "path": path or "/", "entries": entries}
+        if more or download_truncated:
+            listing["truncated"] = True
+        return json.dumps(listing)
 
     # File content — decompress gzip if detected (same pattern as log tools)
     content, gz_truncated = _decompress_gzip(resp.content, _MAX_FILE_BYTES)
@@ -439,7 +415,7 @@ async def browse_build_logs(
         text = raw.decode("utf-8", errors="replace")
     except Exception:
         return error(f"Cannot decode file at {path}")
-    truncated = len(content) > _MAX_FILE_BYTES or gz_truncated
+    truncated = download_truncated or len(content) > _MAX_FILE_BYTES or gz_truncated
 
     result_dict: dict[str, Any] = {
         "log_url": target_url,
@@ -449,17 +425,48 @@ async def browse_build_logs(
     }
 
     if max_lines > 0:
-        all_lines = text.splitlines()
-        total = len(all_lines)
-        limited = all_lines[:max_lines]
-        result_dict["content"] = "\n".join(limited)
+        # Normalize line endings without retaining a list of every line.
+        limited = StringIO()
+        total = 0
+        for total, line in enumerate(iter_log_lines(text), 1):
+            if total <= max_lines:
+                if total > 1:
+                    limited.write("\n")
+                limited.write(line)
+        result_dict["content"] = limited.getvalue()
         result_dict["total_lines"] = total
-        result_dict["lines_returned"] = len(limited)
-        result_dict["has_more"] = len(limited) < total
+        result_dict["lines_returned"] = min(max_lines, total)
+        result_dict["has_more"] = max_lines < total
     else:
         result_dict["content"] = text
 
     return json.dumps(result_dict)
+
+
+def _tail(text: str, count: int, skip_postrun: bool) -> dict[str, Any]:
+    """Retain just the marker search window and the requested lines before it."""
+    lookback = 2000 if skip_postrun else 0
+    total, lines = _scan_log(text, count + lookback)
+    recent: list[str] = []
+    marker = 0
+    base = max(0, total - count - lookback)
+    for n, line in enumerate(lines, base + 1):
+        recent.append(_display(line))
+        if skip_postrun and _RUN_END_MARKER.search(line):
+            marker = n
+    skipped = bool(marker and total > count and total - marker < lookback)
+    end = marker if skipped else total
+    start = max(0, end - count)
+    tail = recent[start - base : end - base]
+    result: dict[str, Any] = {
+        "total_lines": total,
+        "tail_from": start + 1,
+        "count": len(tail),
+        "lines": tail,
+    }
+    if skipped:
+        result.update(skipped_postrun=True, postrun_lines=total - end)
+    return result
 
 
 @mcp.tool(title="Log Tail", annotations=_READ_ONLY)
@@ -474,10 +481,7 @@ async def tail_build_log(
     skip_postrun: bool = True,
     direct_log_url: str = "",
 ) -> str:
-    """Get the last N lines of a build log — fastest way to see why a build failed.
-
-    More token-efficient than get_build_log(mode="summary") when you
-    just need the tail.
+    """Return the end of a build log, optionally skipping post-run output.
 
     Args:
         uuid: Build UUID
@@ -505,39 +509,14 @@ async def tail_build_log(
     txt_url = log_url.rstrip("/") + "/" + log_name.lstrip("/")
     log_bytes, truncated = await _stream_log_with_fallback(app(ctx), txt_url, log_name, log_url)
     raw = strip_ansi(log_bytes.decode("utf-8", errors="replace"))
-    all_lines = raw.splitlines()
-    total = len(all_lines)
-    n = max(1, min(lines, 500))
-
-    # Find the end of the run phase to skip post-run log collection
-    run_end = total
-    skipped_postrun = False
-    if skip_postrun and log_name == "job-output.txt" and total > n:
-        # Scan backwards for the "RUN END" marker (end of actual job)
-        for i in range(total - 1, max(total - 2000, -1), -1):
-            if _RUN_END_MARKER.search(all_lines[i]):
-                run_end = i + 1  # include the marker line
-                skipped_postrun = True
-                break
-
-    tail_start = max(0, run_end - n)
-    tail = all_lines[tail_start:run_end]
-
-    result_dict: dict[str, Any] = {
-        "total_lines": total,
-        "log_url": txt_url,
-        "job": build.get("job_name") or None,
-        "result": build.get("result") or None,
-        "tail_from": tail_start + 1,
-        "count": len(tail),
-        "lines": [strip_zuul_timestamp(line)[:500] for line in tail],
-    }
-    if skipped_postrun:
-        result_dict["skipped_postrun"] = True
-        result_dict["postrun_lines"] = total - run_end
+    result_dict = await asyncio.to_thread(
+        _tail,
+        raw,
+        max(1, min(lines, _MAX_TAIL_LINES)),
+        skip_postrun and log_name == "job-output.txt",
+    )
+    result_dict.update(log_url=txt_url, job=build.get("job_name"), result=build.get("result"))
     if truncated:
         result_dict["truncated"] = True
-        result_dict["warning"] = (
-            "Log exceeded 10 MB — tail is from truncated content, not the actual end"
-        )
+        result_dict["warning"] = "Log was truncated. The tail may omit the actual end of the log."
     return json.dumps(clean(result_dict))

@@ -24,8 +24,10 @@ classifiers = [
 ]
 dependencies = [
     "mcp>=2.0.0,<3.0.0",
+    "anyio>=4",
     "httpx>=0.28.0",
     "defusedxml>=0.7.1",
+    "pydantic-core>=2.41.0",
 ]
 
 [project.optional-dependencies]

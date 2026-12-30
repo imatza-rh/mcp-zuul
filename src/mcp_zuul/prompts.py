@@ -4,21 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from typing import Any
 
 from mcp.server.mcpserver import Context  # noqa: TC002 — MCPServer resolves at runtime
 
 from .formatters import fmt_build, fmt_buildset, fmt_status_item
-from .helpers import api, safepath
+from .helpers import api, require_context, safepath
 from .helpers import tenant as _tenant
 from .server import mcp
 from .tools import _fetch_job_output
+
+log = logging.getLogger("zuul-mcp")
 
 
 @mcp.prompt()
 async def debug_build(uuid: str, tenant: str = "", ctx: Context | None = None) -> str:
     """Investigate a CI build failure - pre-loads build details and structured failures."""
-    assert ctx is not None  # MCPServer always injects ctx
+    ctx = require_context(ctx)
     t = _tenant(ctx, tenant)
     build = await api(ctx, f"/tenant/{safepath(t)}/build/{safepath(uuid)}")
     info = fmt_build(build, brief=False)
@@ -55,7 +58,7 @@ async def debug_build(uuid: str, tenant: str = "", ctx: Context | None = None) -
                         "Consider rechecking before deep investigation.\n"
                     )
         except Exception:
-            pass
+            log.debug("Skipping flaky-job hint because build history is unavailable")
 
     t_arg = f', tenant="{tenant}"' if tenant else ""
     parts.append(
@@ -77,7 +80,7 @@ async def compare_builds(
     uuid1: str, uuid2: str, tenant: str = "", ctx: Context | None = None
 ) -> str:
     """Compare two builds side-by-side - highlights differences in result, timing, nodeset, and failures."""
-    assert ctx is not None
+    ctx = require_context(ctx)
     t = _tenant(ctx, tenant)
     b1 = await api(ctx, f"/tenant/{safepath(t)}/build/{safepath(uuid1)}")
     b2 = await api(ctx, f"/tenant/{safepath(t)}/build/{safepath(uuid2)}")
@@ -113,7 +116,7 @@ async def compare_builds(
 @mcp.prompt()
 async def check_change(change: str, tenant: str = "", ctx: Context | None = None) -> str:
     """Check the current CI status of a change - live pipeline or latest results."""
-    assert ctx is not None
+    ctx = require_context(ctx)
     t = _tenant(ctx, tenant)
 
     # Try live status first
@@ -166,7 +169,7 @@ def _or_empty(val: Any, fallback: Any = None) -> Any:
 @mcp.prompt()
 async def tenant_health(tenant: str = "", ctx: Context | None = None) -> str:
     """Assess overall health of a Zuul tenant - components, config errors, and node pool status."""
-    assert ctx is not None
+    ctx = require_context(ctx)
     t = _tenant(ctx, tenant)
 
     raw = await asyncio.gather(
@@ -205,7 +208,7 @@ async def diagnose_queue_delay(
     tenant: str = "", pipeline: str = "", ctx: Context | None = None
 ) -> str:
     """Diagnose why jobs are queued or delayed - checks nodes, semaphores, and system state."""
-    assert ctx is not None
+    ctx = require_context(ctx)
     t = _tenant(ctx, tenant)
 
     raw = await asyncio.gather(

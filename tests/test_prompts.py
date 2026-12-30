@@ -1,6 +1,7 @@
 """Tests for MCP prompt templates."""
 
 import httpx
+import pytest
 import respx
 
 from mcp_zuul.prompts import (
@@ -355,3 +356,18 @@ class TestDiagnoseQueueDelay:
         )
         result = await diagnose_queue_delay(pipeline="gate", ctx=mock_ctx)
         assert "gate" in result
+
+
+@pytest.mark.parametrize(
+    ("prompt", "args"),
+    [
+        (debug_build, ("uuid",)),
+        (compare_builds, ("one", "two")),
+        (check_change, ("42",)),
+        (tenant_health, ()),
+        (diagnose_queue_delay, ()),
+    ],
+)
+async def test_prompts_require_request_context(prompt, args):
+    with pytest.raises(ValueError, match="MCP request context"):
+        await prompt(*args)

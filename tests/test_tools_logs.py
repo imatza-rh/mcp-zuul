@@ -652,6 +652,16 @@ class TestGetBuildLogUrl:
 
 
 class TestTailBuildLog:
+    async def test_partial_tail_warns_without_assuming_size_limit(self, mock_ctx, monkeypatch):
+        async def partial_text(*args):
+            return b"partial log\n", True
+
+        monkeypatch.setattr("mcp_zuul.tools._logs._stream_log_with_fallback", partial_text)
+        result = json.loads(await tail_build_log(mock_ctx, direct_log_url=make_build()["log_url"]))
+        assert result["truncated"] is True
+        assert "actual end" in result["warning"]
+        assert "10 MB" not in result["warning"]
+
     @respx.mock
     async def test_returns_last_n_lines(self, mock_ctx):
         build = make_build()
@@ -1359,3 +1369,96 @@ class TestNoiseFilter:
         result = json.loads(await get_build_log(mock_ctx, "build-uuid-1", grep="retrying"))
         assert result["matched"] == 1, f"Noise word match should skip filter: {result}"
         assert "noise_filtered" not in result
+
+
+class TestLogBudgets:
+    @respx.mock
+    async def test_pages_and_summary_apply_limits(self, mock_ctx):
+        url = make_build()["log_url"]
+        text = "\n".join(f"line {i}" for i in range(1, 602))
+        respx.get(url + "job-output.txt").mock(return_value=httpx.Response(200, text=text))
+
+        async def read(**options):
+            return json.loads(await get_build_log(mock_ctx, direct_log_url=url, **options))
+
+        first = await read(start_line=2, end_line=600)
+        assert first["count"] == 200
+        assert first["end_line"] == 201
+        assert first["has_more"] is True
+        assert (await read(start_line=202))["count"] == 200
+        assert (await read(start_line=601))["count"] == 1
+        summary = await read(lines=10000)
+        assert len(summary["tail"]) == 500
+        assert summary["tail"][0] == "line 102"
+        assert summary["tail"][-1] == "line 601"
+        assert summary["total_lines"] == 601
+
+    async def test_partial_download_visible_in_every_log_mode(self, mock_ctx, monkeypatch):
+        async def partial(*args):
+            return b"first\nERROR\nlast", True
+
+        monkeypatch.setattr("mcp_zuul.tools._logs._stream_log_with_fallback", partial)
+        for options in (
+            {"mode": "errors"},
+            {"mode": "summary"},
+            {"mode": "full"},
+            {"start_line": 1},
+            {"grep": "error", "context": 1},
+        ):
+            result = json.loads(
+                await get_build_log(mock_ctx, direct_log_url=make_build()["log_url"], **options)
+            )
+            assert result["truncated"] is True
+            assert result["total_lines"] == 3
+
+    @respx.mock
+    async def test_directory_and_missing_file_hints_are_bounded(self, mock_ctx):
+        url = make_build()["log_url"]
+        text = '<a href="../">parent</a>' + "".join(f'<a href="f{i}">file</a>' for i in range(550))
+        respx.get(url).mock(return_value=httpx.Response(200, html=text))
+        listing = json.loads(await browse_build_logs(mock_ctx, direct_log_url=url))
+        assert len(listing["entries"]) == 500
+        assert listing["truncated"] is True
+        respx.get(url + "missing.gz").mock(return_value=httpx.Response(404))
+        result = json.loads(
+            await get_build_log(mock_ctx, direct_log_url=url, log_name="missing.gz")
+        )
+        assert "f9" in result["error"]
+        assert "f10" not in result["error"]
+
+    async def test_partial_directory_marks_download_truncated(self, mock_ctx, monkeypatch):
+        async def partial(*args, **kwargs):
+            return httpx.Response(
+                200,
+                html='<a href="job-output.txt">output</a>',
+                request=httpx.Request("GET", make_build()["log_url"]),
+                extensions={"truncated": True},
+            )
+
+        monkeypatch.setattr("mcp_zuul.tools._logs.fetch_log_url", partial)
+        result = json.loads(
+            await browse_build_logs(mock_ctx, direct_log_url=make_build()["log_url"])
+        )
+        assert result["entries"] == ["job-output.txt"]
+        assert result["truncated"] is True
+
+    async def test_partial_file_marks_download_truncated(self, mock_ctx, monkeypatch):
+        async def partial(*args, **kwargs):
+            return httpx.Response(
+                200,
+                text="first\r\n\rsecond\u2028third",
+                request=httpx.Request("GET", make_build()["log_url"]),
+                extensions={"truncated": True},
+            )
+
+        monkeypatch.setattr("mcp_zuul.tools._logs.fetch_log_url", partial)
+        result = json.loads(
+            await browse_build_logs(
+                mock_ctx, direct_log_url=make_build()["log_url"], path="log.txt", max_lines=3
+            )
+        )
+        assert result["content"] == "first\n\nsecond"
+        assert result["lines_returned"] == 3
+        assert result["total_lines"] == 4
+        assert result["has_more"] is True
+        assert result["truncated"] is True

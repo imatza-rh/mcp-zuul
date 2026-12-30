@@ -12,15 +12,30 @@ from mcp.types import ToolAnnotations
 
 from ..helpers import app, error, fetch_log_url, parse_iso_timestamp, parse_zuul_url
 from ..helpers import tenant as _tenant
-
-# Re-export parsers for backward compat (tests import from mcp_zuul.tools)
-from ..parsers import (  # noqa: F401
+from ..parsers import (
     _extract_inner_recap,
     _grep_log_context,
     _parse_playbooks,
     _smart_truncate,
     parse_playbooks,
 )
+
+# Shared tool settings and compatibility imports used by sibling modules.
+__all__ = [
+    "_DESTRUCTIVE",
+    "_MAX_FILE_BYTES",
+    "_MAX_JSON_LOG_BYTES",
+    "_MAX_LOG_LINES",
+    "_READ_ONLY",
+    "_RUN_END_MARKER",
+    "_WRITE",
+    "TimeFilters",
+    "_extract_inner_recap",
+    "_grep_log_context",
+    "_parse_playbooks",
+    "_smart_truncate",
+    "parse_playbooks",
+]
 
 log = logging.getLogger("zuul-mcp")
 
@@ -40,10 +55,10 @@ def _decompress_gzip(data: bytes, max_bytes: int = _MAX_DECOMPRESS_BYTES) -> tup
     try:
         d = zlib.decompressobj(wbits=31)
         decompressed = d.decompress(data, max_bytes + 1)
-        extra_truncated = len(decompressed) > max_bytes
-        if extra_truncated:
-            decompressed = decompressed[:max_bytes]
-        return decompressed, extra_truncated
+        # A missing trailer or more members can leave a parseable prefix.
+        # Only advertise a complete log when the whole input was consumed.
+        partial = len(decompressed) > max_bytes or not d.eof or bool(d.unused_data)
+        return decompressed[:max_bytes], partial
     except (zlib.error, EOFError, OSError) as e:
         raise ValueError(f"Failed to decompress gzipped log: {e}") from e
 
@@ -161,9 +176,8 @@ async def _fetch_job_output(ctx: Context, log_url: str) -> tuple[list[dict], lis
             resp = await fetch_log_url(a, log_url.rstrip("/") + "/" + suffix)
             if resp.status_code != 200:
                 continue
-            # Skip JSON parsing if content hit the streaming size cap -
-            # truncated JSON will always fail to parse.
-            if len(resp.content) >= _MAX_JSON_LOG_BYTES:
+            # A prefix ending on a valid JSON boundary is still incomplete.
+            if resp.extensions.get("truncated") or len(resp.content) >= _MAX_JSON_LOG_BYTES:
                 log.info(
                     "job-output.json truncated at %d bytes, falling back to text",
                     len(resp.content),
@@ -181,10 +195,7 @@ async def _fetch_job_output(ctx: Context, log_url: str) -> tuple[list[dict], lis
                     log.info("Corrupted file-level gzip, trying next suffix")
                     continue
                 if gz_truncated:
-                    log.info(
-                        "gzip decompressed output exceeds %d bytes, skipping",
-                        _MAX_JSON_LOG_BYTES,
-                    )
+                    log.info("Incomplete or oversized gzip job output, skipping")
                     continue
             data = json.loads(content)
             if isinstance(data, list):

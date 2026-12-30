@@ -117,6 +117,13 @@ class TestDequeue:
 
 class TestAutoholdCreate:
     @respx.mock
+    async def test_visible_but_blocked_in_read_only(self, mock_ctx):
+        mock_ctx.request_context.lifespan_context.config.read_only = True
+        result = json.loads(await autohold_create(mock_ctx, project="org/repo", job="deploy-job"))
+        assert "Write operations disabled" in result["error"]
+        assert not respx.calls
+
+    @respx.mock
     async def test_creates_autohold(self, mock_ctx):
         respx.post(
             "https://zuul.example.com/api/tenant/test-tenant/project/org%2Frepo/autohold"
@@ -165,6 +172,13 @@ class TestAutoholdCreate:
 
 
 class TestAutoholdDelete:
+    @respx.mock
+    async def test_visible_but_blocked_in_read_only(self, mock_ctx):
+        mock_ctx.request_context.lifespan_context.config.read_only = True
+        result = json.loads(await autohold_delete(mock_ctx, autohold_id="42"))
+        assert "Write operations disabled" in result["error"]
+        assert not respx.calls
+
     @respx.mock
     async def test_deletes_autohold(self, mock_ctx):
         respx.delete("https://zuul.example.com/api/tenant/test-tenant/autohold/42").mock(

@@ -73,24 +73,25 @@ ok "All pre-flight checks passed"
 
 info "Running validation suite"
 
-uv run ruff check src/ tests/
+uv run --locked --extra dev ruff check src/ tests/
 ok "Lint passed"
 
-uv run ruff format --check src/ tests/
+uv run --locked --extra dev ruff format --check src/ tests/
 ok "Format check passed"
 
-uv run mypy src/mcp_zuul/
+uv run --locked --extra dev mypy src/mcp_zuul/
 ok "Type check passed"
 
-uv run pytest tests/ -v --tb=short
+uv run --locked --extra dev pytest tests/ -v --tb=short
 ok "Tests passed"
 
 # ── Bump version ─────────────────────────────────────────────────────────────
 
 info "Bumping version: ${CURRENT} → ${VERSION}"
 
-# pyproject.toml: version = "X.Y.Z"
-sed -i '' "s/^version = \"${CURRENT}\"/version = \"${VERSION}\"/" pyproject.toml
+# Keep the project metadata and dependency lock at the same version.
+uv version --no-sync "$VERSION"
+uv lock --check
 
 # server.json: two occurrences of the version string
 sed -i '' "s/\"${CURRENT}\"/\"${VERSION}\"/g" server.json
@@ -105,7 +106,7 @@ ok "Version bumped in pyproject.toml and server.json"
 
 info "Committing version bump"
 
-git add pyproject.toml server.json
+git add pyproject.toml server.json uv.lock
 git commit -s -m "[CHORE] Bump version to ${VERSION}"
 ok "Committed"
 

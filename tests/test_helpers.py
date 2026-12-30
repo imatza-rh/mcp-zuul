@@ -1031,3 +1031,36 @@ class TestSanitizeUrl:
 
     def test_empty_string(self):
         assert _sanitize_url("") == ""
+
+
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("content", [b"abcd", b"abcde"])
+@respx.mock
+async def test_fetch_preserves_truncation_for_direct_and_retry(mock_ctx, content, retry):
+    a = mock_ctx.request_context.lifespan_context
+    url = "https://logs.example.com/build/sample"
+    responses = [httpx.Response(200, content=content)]
+    if retry:
+        responses.insert(0, httpx.DecodingError("bad encoding"))
+    route = respx.get(url).mock(side_effect=responses)
+    response = await fetch_log_url(a, url, max_bytes=4)
+    assert route.call_count == (2 if retry else 1)
+    assert response.content == b"abcd"
+    assert response.extensions.get("truncated", False) is (len(content) > 4)
+
+
+async def test_incomplete_job_output_uses_fallback_even_for_valid_json(mock_ctx, monkeypatch):
+    from mcp_zuul.tools import _common
+
+    calls = []
+
+    async def fetch(app, url):
+        calls.append(url)
+        if url.endswith(".gz"):
+            return httpx.Response(200, content=b"[]", extensions={"truncated": True})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(_common, "fetch_log_url", fetch)
+    _, _, ok = await _common._fetch_job_output(mock_ctx, "https://logs.example.com/")
+    assert not ok
+    assert len(calls) == 2

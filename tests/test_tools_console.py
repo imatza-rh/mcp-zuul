@@ -3,7 +3,7 @@
 import asyncio
 import json
 import ssl
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from unittest.mock import AsyncMock, MagicMock, patch
 
 
@@ -15,7 +15,7 @@ class _FakeClose:
         self.reason = reason
 
 
-def _make_ws(messages: list[str], *, block: bool = False) -> AsyncMock:
+def _make_ws(messages: Sequence[str | bytes], *, block: bool = False) -> AsyncMock:
     """Create a mock WebSocket that yields messages.
 
     With block=False (default), the iterator ends after messages — fast tests.
@@ -24,7 +24,7 @@ def _make_ws(messages: list[str], *, block: bool = False) -> AsyncMock:
     ws = AsyncMock()
     ws.send = AsyncMock()
 
-    async def _aiter() -> AsyncIterator[str]:
+    async def _aiter() -> AsyncIterator[str | bytes]:
         for m in messages:
             yield m
         if block:
@@ -553,17 +553,20 @@ class TestStreamBuildConsole:
         """The timeout fires to stop reading from a live (blocking) stream."""
         from mcp_zuul.tools._console import stream_build_console
 
-        ws = _make_ws(["live output\n"], block=True)
+        ws = _make_ws(["x" * 4100 + "\nlive output\n", "y" * 4096, "extra"], block=True)
         mod = _mock_ws_module(connect_rv=ws)
 
         with patch("mcp_zuul.tools._console._import_websockets", return_value=mod):
             result = json.loads(
-                await stream_build_console(mock_ctx, uuid="abc123", tenant="test-tenant", timeout=3)
+                await stream_build_console(mock_ctx, uuid="abc123", lines=2, timeout=3)
             )
 
-        assert result["lines_returned"] == 1
+        assert result["lines_returned"] == 2
+        assert result["total_lines_received"] == 3
+        assert result["truncated_lines"] == 2
+        assert result["tail"]
         assert result["timeout_seconds"] == 3
-        assert "live output" in result["console"]
+        assert result["console"] == "live output\n" + "y" * 4096
 
     async def test_invalid_base_url_scheme(self, mock_ctx):
         """Non-http/https base URL returns clear error."""
@@ -683,6 +686,22 @@ class TestStreamBuildConsole:
 
         assert result["total_lines_received"] == 2
         assert "line2_no_newline" in result["console"]
+
+    async def test_stream_transport_timeout_does_not_return_partial_success(self, mock_ctx):
+        from mcp_zuul.tools._console import stream_build_console
+
+        async def interrupted() -> AsyncIterator[str]:
+            yield "partial output\n"
+            raise TimeoutError("private transport detail")
+
+        ws = _make_ws([])
+        ws.__aiter__ = lambda self: interrupted()
+        mod = _mock_ws_module(connect_rv=ws)
+        with patch("mcp_zuul.tools._console._import_websockets", return_value=mod):
+            result = json.loads(await stream_build_console(mock_ctx, uuid="abc123", timeout=3))
+
+        assert result == {"error": "Console stream connection timed out"}
+        ws.__aexit__.assert_awaited_once()
 
     async def test_open_timeout_produces_clear_error(self, mock_ctx):
         """open_timeout failure returns timeout-specific error, not generic OSError."""
@@ -906,3 +925,56 @@ class TestStreamBuildConsoleKerberos:
         assert "internal error" not in result["error"].lower()
 
         mock_ctx.request_context.lifespan_context.config.use_kerberos = False
+
+
+async def test_console_bounds_fragmented_and_unterminated_lines(mock_ctx):
+    from mcp_zuul.tools._console import stream_build_console
+
+    ws = _make_ws(["a" * 4096, "\n", "b" * 4000, "c" * 200, "d" * 5000, "\nok\n", "x" * 6000])
+    with patch(
+        "mcp_zuul.tools._console._import_websockets", return_value=_mock_ws_module(connect_rv=ws)
+    ):
+        result = json.loads(await stream_build_console(mock_ctx, uuid="abc123"))
+    assert result["console"].splitlines() == ["a" * 4096, "b" * 4000 + "c" * 96, "ok", "x" * 4096]
+    assert result["total_lines_received"] == 4
+    assert result["truncated_lines"] == 2
+    assert not result["tail"]
+
+
+async def test_console_preserves_split_ansi_sequences_at_normal_length(mock_ctx):
+    from mcp_zuul.tools._console import stream_build_console
+
+    ws = _make_ws(["\x1b[", "31mfail", "ed\x1b[0m\n\nnext"])
+    with patch(
+        "mcp_zuul.tools._console._import_websockets", return_value=_mock_ws_module(connect_rv=ws)
+    ):
+        result = json.loads(await stream_build_console(mock_ctx, uuid="abc123"))
+    assert result["console"] == "failed\nnext"
+    assert "truncated_lines" not in result
+
+
+async def test_console_strips_ansi_prefixes_cut_by_line_limit(mock_ctx):
+    from mcp_zuul.tools._console import stream_build_console
+
+    ws = _make_ws(["a" * 4095 + "\x1b", "[0m\n", "b" * 4091 + "\x1b[1;3", "1mred\nok\n"])
+    with patch(
+        "mcp_zuul.tools._console._import_websockets", return_value=_mock_ws_module(connect_rv=ws)
+    ):
+        result = json.loads(await stream_build_console(mock_ctx, uuid="abc123"))
+
+    assert result["console"].splitlines() == ["a" * 4095, "b" * 4091, "ok"]
+    assert result["truncated_lines"] == 2
+
+
+async def test_console_counts_split_utf8_characters_once(mock_ctx):
+    from mcp_zuul.tools._console import stream_build_console
+
+    ws = _make_ws([b"a" * 4095 + b"\xe2", b"\x82", b"\xac\npartial \xe2"])
+    with patch(
+        "mcp_zuul.tools._console._import_websockets", return_value=_mock_ws_module(connect_rv=ws)
+    ):
+        result = json.loads(await stream_build_console(mock_ctx, uuid="abc123"))
+
+    assert result["console"] == "a" * 4095 + "€\npartial \ufffd"
+    assert result["total_lines_received"] == 2
+    assert "truncated_lines" not in result
