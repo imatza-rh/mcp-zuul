@@ -16,6 +16,7 @@ from urllib.parse import unquote, urlparse
 import httpx
 from mcp.server.mcpserver import Context
 
+from .. import log_work
 from ..errors import handle_errors
 from ..helpers import (
     AppContext,
@@ -48,6 +49,7 @@ from ._common import (
     _no_log_url_error,
     _resolve,
     _validate_log_url,
+    log_request,
 )
 
 log = logging.getLogger("zuul-mcp")
@@ -269,6 +271,7 @@ async def _stream_log_with_fallback(
 
 @mcp.tool(title="Read Build Log", annotations=_READ_ONLY)
 @handle_errors
+@log_request
 async def get_build_log(
     ctx: Context,
     uuid: str = "",
@@ -324,12 +327,15 @@ async def get_build_log(
     txt_url = log_url.rstrip("/") + "/" + log_name.lstrip("/")
 
     a = app(ctx)
+    await log_work.reserve(log_work.TEXT)
     log_bytes, truncated = await _stream_log_with_fallback(a, txt_url, log_name, log_url)
-    raw = strip_ansi(log_bytes.decode("utf-8", errors="replace"))
+    raw = log_bytes.decode("utf-8", errors="replace")
+    del log_bytes
+    raw = strip_ansi(raw)
     if start_line > 0:
         if end_line > 0 and end_line < start_line:
             return error(f"end_line {end_line} is before start_line {start_line}")
-        result = await asyncio.to_thread(_page, raw, start_line - 1, end_line)
+        result = await log_work.run_log_worker(_page, raw, start_line - 1, end_line)
         total = result["total_lines"]
         if start_line > total:
             return error(f"start_line {start_line} exceeds total {total} lines")
@@ -346,8 +352,7 @@ async def get_build_log(
             return error("Regex rejected: nested quantifiers can cause catastrophic backtracking")
         try:
             result = await asyncio.wait_for(
-                asyncio.get_running_loop().run_in_executor(
-                    a.grep_executor,
+                log_work.run_log_worker(
                     _grep_lines,
                     raw,
                     grep,
@@ -355,6 +360,7 @@ async def get_build_log(
                     filter_noise,
                     max(1, min(max_matches, 200)),
                     max(0, min(context, 10)),
+                    executor=a.grep_executor,
                 ),
                 timeout=_GREP_TIMEOUT,
             )
@@ -366,13 +372,13 @@ async def get_build_log(
             )
     elif mode in ("summary", "errors"):
         tail_count = max(1, min(lines or 50, _MAX_TAIL_LINES)) if mode == "summary" else 0
-        result = await asyncio.to_thread(_summary, raw, tail_count)
+        result = await log_work.run_log_worker(_summary, raw, tail_count)
         if mode == "summary":
             result.update(job=build.get("job_name"), result=build.get("result"))
         result = clean(result)
     else:
         offset = max(0, lines)
-        result = await asyncio.to_thread(_page, raw, offset)
+        result = await log_work.run_log_worker(_page, raw, offset)
         result["offset"] = offset
 
     result["log_url"] = txt_url
@@ -383,6 +389,7 @@ async def get_build_log(
 
 @mcp.tool(title="Browse Log Files", annotations=_READ_ONLY)
 @handle_errors
+@log_request
 async def browse_build_logs(
     ctx: Context,
     uuid: str = "",
@@ -429,6 +436,7 @@ async def browse_build_logs(
     # Cap download at 4x the file display limit — enough headroom for
     # gzip compression ratios while avoiding the 20 MB default that
     # wastes bandwidth when the output is capped at _MAX_FILE_BYTES.
+    await log_work.reserve(log_work.BROWSE)
     resp = await fetch_log_url(a, target_url, max_bytes=_MAX_FILE_BYTES * 4)
     if resp.status_code == 404:
         display_path = path or "/"
@@ -536,6 +544,7 @@ def _tail(text: str, count: int, skip_postrun: bool) -> dict[str, Any]:
 
 @mcp.tool(title="Log Tail", annotations=_READ_ONLY)
 @handle_errors
+@log_request
 async def tail_build_log(
     ctx: Context,
     uuid: str = "",
@@ -572,9 +581,12 @@ async def tail_build_log(
         return error(f"Invalid log_name: {log_name!r}")
 
     txt_url = log_url.rstrip("/") + "/" + log_name.lstrip("/")
+    await log_work.reserve(log_work.TEXT)
     log_bytes, truncated = await _stream_log_with_fallback(app(ctx), txt_url, log_name, log_url)
-    raw = strip_ansi(log_bytes.decode("utf-8", errors="replace"))
-    result_dict = await asyncio.to_thread(
+    raw = log_bytes.decode("utf-8", errors="replace")
+    del log_bytes
+    raw = strip_ansi(raw)
+    result_dict = await log_work.run_log_worker(
         _tail,
         raw,
         max(1, min(lines, _MAX_TAIL_LINES)),

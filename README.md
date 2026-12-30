@@ -87,7 +87,7 @@ See [Setup](#setup) for full configuration options including Kerberos and multi-
 
 **Job dependency graph** — `get_freeze_jobs` returns the fully-resolved job graph for a pipeline/project/branch, showing all jobs with their dependencies after inheritance resolution.
 
-**Kerberos/SPNEGO auth** — First-class support for Zuul instances behind OIDC + Kerberos. Drives the full SPNEGO redirect chain automatically. Session cookies persist and re-authenticate transparently on expiry.
+**Kerberos/SPNEGO auth** — First-class support for Zuul instances behind OIDC + Kerberos. MCP starts before sign-in. Run `check_health` to verify connectivity and complete the first sign-in. Session cookies persist and re-authenticate transparently on expiry.
 
 **Streamable HTTP transport** — Run as a persistent HTTP server with `MCP_TRANSPORT=streamable-http` for remote/shared deployment. Supports stdio (default), SSE, and streamable-http.
 
@@ -257,7 +257,11 @@ claude mcp add zuul \
 | `ZUUL_DEFAULT_TENANT` | No | — | Default tenant (saves passing `tenant` on every call) |
 | `ZUUL_AUTH_TOKEN` | No | — | Bearer token for authenticated instances |
 | `ZUUL_USE_KERBEROS` | No | `false` | Enable Kerberos/SPNEGO authentication |
-| `ZUUL_TIMEOUT` | No | `30` | HTTP timeout in seconds |
+| `ZUUL_TIMEOUT` | No | `30` | HTTP timeout in seconds, including the entire API GET retry cycle |
+| `ZUUL_LOG_BUDGET_MIB` | No | `150` | Estimated payload budget for concurrent log operations per MCP lifespan |
+| `ZUUL_LOG_MAX_ACTIVE` | No | `5` | Maximum active log operations |
+| `ZUUL_LOG_MAX_QUEUE` | No | `10` | Waiting operations before the server reports busy. Set to `0` to disable waiting. |
+| `ZUUL_LOG_DEADLINE` | No | `300` | Shared log request deadline in seconds, including queue time and fallback reads |
 | `ZUUL_VERIFY_SSL` | No | `true` | SSL certificate verification |
 | `MCP_TRANSPORT` | No | `stdio` | Transport: `stdio`, `sse`, or `streamable-http` |
 | `MCP_HOST` | No | `127.0.0.1` | HTTP server bind address (non-stdio transports) |
@@ -266,6 +270,8 @@ claude mcp add zuul \
 | `ZUUL_DISABLED_TOOLS` | No | — | Comma-separated list of tools to disable (mutually exclusive with above) |
 | `ZUUL_READ_ONLY` | No | `true` | Set to `false` to enable pipeline writes and autohold creation or deletion. |
 | `LOGJUICER_URL` | No | — | LogJuicer base URL for ML-based log anomaly detection |
+
+See [log resource limits](docs/getting-started.md#log-resource-limits) for sizing and overload behavior.
 
 ### Token authentication
 

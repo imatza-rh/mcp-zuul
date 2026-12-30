@@ -406,23 +406,23 @@ class TestKerberosSSLError:
         return cfg
 
     async def test_ssl_error_gives_actionable_hint(self):
-        """Kerberos auth SSL failure should suggest ZUUL_VERIFY_SSL=false."""
-        from unittest.mock import AsyncMock, patch
+        """Kerberos auth SSL failure should point to the trusted CA configuration."""
+        from unittest.mock import MagicMock, patch
 
         from mcp_zuul.server import lifespan
         from tests._factories import make_ssl_connect_error
 
-        mock_server = AsyncMock()
+        mock_server = MagicMock()
         with (
             patch("mcp_zuul.server.Config.from_env") as mock_config,
-            patch("mcp_zuul.server.kerberos_auth") as mock_auth,
+            patch("mcp_zuul.helpers.kerberos_auth") as mock_auth,
         ):
             self._mock_kerberos_config(mock_config)
             mock_auth.side_effect = make_ssl_connect_error()
 
-            with pytest.raises(RuntimeError, match="ZUUL_VERIFY_SSL"):
-                async with lifespan(mock_server):
-                    pass
+            with pytest.raises(ValueError, match="trusted CA"):
+                async with lifespan(mock_server) as app:
+                    await app.ensure_authenticated()
 
     async def test_non_ssl_connect_error_reraises(self):
         """Non-SSL ConnectError during Kerberos auth should re-raise as-is."""

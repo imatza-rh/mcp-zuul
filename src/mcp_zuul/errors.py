@@ -13,7 +13,7 @@ from .helpers import error, is_ssl_error
 log = logging.getLogger("zuul-mcp")
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
-_CSS_BLOCK_RE = re.compile(r"[\w#.\-]+\s*\{[^}]*\}")
+_CSS_BLOCK_RE = re.compile(r"(?<![\w#.\-])[\w#.\-]+\s*\{[^}]*\}")
 
 
 def _clean_body(text: str, limit: int = 200) -> str:
@@ -59,7 +59,16 @@ def handle_errors(
         try:
             return await func(*args, **kwargs)
         except httpx.HTTPStatusError as e:
-            body = _clean_body(e.response.text)
+            # Keep decoding, HTML cleanup and whitespace splitting bounded.
+            content = e.response.content
+            prefix = content[:4096]
+            try:
+                text = prefix.decode(e.response.encoding or "utf-8", errors="replace")
+            except (LookupError, UnicodeError):
+                text = prefix.decode("utf-8", errors="replace")
+            body = _clean_body(text)
+            if len(content) > len(prefix):
+                body += " (truncated)"
             msg = f"API returned {e.response.status_code}: {body}"
             if e.response.status_code == 404:
                 host = e.request.url.host
@@ -68,6 +77,8 @@ def handle_errors(
                     f"Zuul instance, use the corresponding MCP server)"
                 )
             return error(msg)
+        except httpx.RemoteProtocolError:
+            return error("Upstream connection closed or returned an invalid HTTP response")
         except httpx.DecodingError:
             return error(
                 "Log file decompression failed (corrupted gzip). "

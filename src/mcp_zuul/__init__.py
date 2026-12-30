@@ -12,7 +12,15 @@ __all__ = ["AppContext", "Config", "clean", "main", "mcp", "strip_ansi"]
 
 
 def main():
+    import logging
     import sys
+
+    # HTTPX INFO includes signed URLs. Leave embedding applications in
+    # control of their own logging policy when they import this module.
+    for name in ("httpx", "httpcore"):
+        logger = logging.getLogger(name)
+        if logger.getEffectiveLevel() < logging.WARNING:
+            logger.setLevel(logging.WARNING)
 
     try:
         config = Config.from_env()

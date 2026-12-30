@@ -10,8 +10,9 @@ from typing import Any
 from mcp.server.mcpserver import Context  # noqa: TC002 — MCPServer resolves at runtime
 
 from .formatters import fmt_build, fmt_buildset, fmt_status_item
-from .helpers import api, require_context, safepath
+from .helpers import api, app, require_context, safepath
 from .helpers import tenant as _tenant
+from .log_work import STRUCTURED, reserve
 from .server import mcp
 from .tools import _fetch_job_output
 
@@ -22,43 +23,46 @@ log = logging.getLogger("zuul-mcp")
 async def debug_build(uuid: str, tenant: str = "", ctx: Context | None = None) -> str:
     """Investigate a CI build failure - pre-loads build details and structured failures."""
     ctx = require_context(ctx)
-    t = _tenant(ctx, tenant)
-    build = await api(ctx, f"/tenant/{safepath(t)}/build/{safepath(uuid)}")
-    info = fmt_build(build, brief=False)
+    with app(ctx).log_capacity.request():
+        t = _tenant(ctx, tenant)
+        build = await api(ctx, f"/tenant/{safepath(t)}/build/{safepath(uuid)}")
+        info = fmt_build(build, brief=False)
 
-    # Fetch structured failures via shared helper
-    failures: list[dict] = []
-    log_url = build.get("log_url")
-    if log_url and build.get("result") not in ("SUCCESS", "SKIPPED"):
-        _playbooks, failures, _ok = await _fetch_job_output(ctx, log_url)
+        # Fetch structured failures via shared helper
+        failures: list[dict] = []
+        log_url = build.get("log_url")
+        if log_url and build.get("result") not in ("SUCCESS", "SKIPPED"):
+            with app(ctx).log_capacity.request():
+                await reserve(STRUCTURED)
+                _playbooks, failures, _ok = await _fetch_job_output(ctx, log_url)
 
-    parts = [
-        "Investigate this Zuul CI build failure:\n",
-        f"## Build Details\n```json\n{json.dumps(info, indent=2)}\n```\n",
-    ]
-    if failures:
-        parts.append(f"## Failed Tasks\n```json\n{json.dumps(failures, indent=2)}\n```\n")
+        parts = [
+            "Investigate this Zuul CI build failure:\n",
+            f"## Build Details\n```json\n{json.dumps(info, indent=2)}\n```\n",
+        ]
+        if failures:
+            parts.append(f"## Failed Tasks\n```json\n{json.dumps(failures, indent=2)}\n```\n")
 
-    # Check if this job is flaky by looking at recent build history
-    flaky_hint = ""
-    job_name = build.get("job_name", "")
-    if job_name and build.get("result") not in ("SUCCESS", "SKIPPED"):
-        try:
-            recent = await api(
-                ctx, f"/tenant/{safepath(t)}/builds", {"job_name": job_name, "limit": 10}
-            )
-            if len(recent) >= 3:
-                fail_count = sum(1 for b in recent if b.get("result") == "FAILURE")
-                success_count = sum(1 for b in recent if b.get("result") == "SUCCESS")
-                if fail_count > 0 and success_count > 0:
-                    rate = round(fail_count / len(recent) * 100)
-                    flaky_hint = (
-                        f"\n**Flaky signal**: {fail_count}/{len(recent)} recent builds failed "
-                        f"({rate}% failure rate) with mixed results - likely flaky. "
-                        "Consider rechecking before deep investigation.\n"
-                    )
-        except Exception:
-            log.debug("Skipping flaky-job hint because build history is unavailable")
+        # Check if this job is flaky by looking at recent build history
+        flaky_hint = ""
+        job_name = build.get("job_name", "")
+        if job_name and build.get("result") not in ("SUCCESS", "SKIPPED"):
+            try:
+                recent = await api(
+                    ctx, f"/tenant/{safepath(t)}/builds", {"job_name": job_name, "limit": 10}
+                )
+                if len(recent) >= 3:
+                    fail_count = sum(1 for b in recent if b.get("result") == "FAILURE")
+                    success_count = sum(1 for b in recent if b.get("result") == "SUCCESS")
+                    if fail_count > 0 and success_count > 0:
+                        rate = round(fail_count / len(recent) * 100)
+                        flaky_hint = (
+                            f"\n**Flaky signal**: {fail_count}/{len(recent)} recent builds failed "
+                            f"({rate}% failure rate) with mixed results - likely flaky. "
+                            "Consider rechecking before deep investigation.\n"
+                        )
+            except Exception:
+                log.debug("Skipping flaky-job hint because build history is unavailable")
 
     t_arg = f', tenant="{tenant}"' if tenant else ""
     parts.append(
@@ -81,27 +85,30 @@ async def compare_builds(
 ) -> str:
     """Compare two builds side-by-side - highlights differences in result, timing, nodeset, and failures."""
     ctx = require_context(ctx)
-    t = _tenant(ctx, tenant)
-    b1 = await api(ctx, f"/tenant/{safepath(t)}/build/{safepath(uuid1)}")
-    b2 = await api(ctx, f"/tenant/{safepath(t)}/build/{safepath(uuid2)}")
-    info1 = fmt_build(b1, brief=False)
-    info2 = fmt_build(b2, brief=False)
+    with app(ctx).log_capacity.request():
+        t = _tenant(ctx, tenant)
+        b1 = await api(ctx, f"/tenant/{safepath(t)}/build/{safepath(uuid1)}")
+        b2 = await api(ctx, f"/tenant/{safepath(t)}/build/{safepath(uuid2)}")
+        info1 = fmt_build(b1, brief=False)
+        info2 = fmt_build(b2, brief=False)
 
-    parts = [
-        "Compare these two Zuul CI builds and identify what changed:\n",
-        f"## Build A\n```json\n{json.dumps(info1, indent=2)}\n```\n",
-        f"## Build B\n```json\n{json.dumps(info2, indent=2)}\n```\n",
-    ]
+        parts = [
+            "Compare these two Zuul CI builds and identify what changed:\n",
+            f"## Build A\n```json\n{json.dumps(info1, indent=2)}\n```\n",
+            f"## Build B\n```json\n{json.dumps(info2, indent=2)}\n```\n",
+        ]
 
-    # Fetch failures for failed builds via shared helper
-    for label, build in [("A", b1), ("B", b2)]:
-        log_url = build.get("log_url")
-        if log_url and build.get("result") not in ("SUCCESS", "SKIPPED", None):
-            _playbooks, tasks, _ok = await _fetch_job_output(ctx, log_url)
-            if tasks:
-                parts.append(
-                    f"## Build {label} Failures\n```json\n{json.dumps(tasks, indent=2)}\n```\n"
-                )
+        # Fetch failures for failed builds via shared helper
+        for label, build in [("A", b1), ("B", b2)]:
+            log_url = build.get("log_url")
+            if log_url and build.get("result") not in ("SUCCESS", "SKIPPED", None):
+                with app(ctx).log_capacity.request():
+                    await reserve(STRUCTURED)
+                    _playbooks, tasks, _ok = await _fetch_job_output(ctx, log_url)
+                if tasks:
+                    parts.append(
+                        f"## Build {label} Failures\n```json\n{json.dumps(tasks, indent=2)}\n```\n"
+                    )
 
     parts.append(
         "## Analysis\n"

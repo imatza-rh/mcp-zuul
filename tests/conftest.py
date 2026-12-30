@@ -19,6 +19,10 @@ from mcp_zuul.helpers import AppContext
 _CONFIG_ENV_VARS = (
     "ZUUL_URL",
     "ZUUL_TIMEOUT",
+    "ZUUL_LOG_BUDGET_MIB",
+    "ZUUL_LOG_MAX_ACTIVE",
+    "ZUUL_LOG_MAX_QUEUE",
+    "ZUUL_LOG_DEADLINE",
     "ZUUL_USE_KERBEROS",
     "ZUUL_AUTH_TOKEN",
     "ZUUL_ENABLED_TOOLS",

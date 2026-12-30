@@ -588,3 +588,34 @@ def test_failure_detail_limit_does_not_change_totals():
     assert suite["passed"] == 5
     assert len(suite["failures"]) == 50
     assert suite["truncated_failures"] == 10
+
+
+def test_junit_discovery_does_not_build_paths_for_unrelated_leaves():
+    from mcp_zuul.tools._tests import _find_test_xmls
+
+    class UnrelatedLog(str):
+        def __format__(self, spec):
+            pytest.fail("built a full path for a non-XML leaf")
+
+    tree = [
+        {"name": UnrelatedLog("log.txt")},
+        {"name": "report.xml"},
+        {"name": "nested", "children": [{"name": "other.xml"}]},
+        {"name": "crd", "children": [{"name": "excluded.xml"}]},
+    ]
+    assert list(_find_test_xmls(tree, "Tests")) == ["Tests/report.xml", "Tests/nested/other.xml"]
+
+
+def test_junit_cases_without_children_skip_status_lookups(monkeypatch):
+    from xml.etree.ElementTree import Element
+
+    from mcp_zuul.tools import _tests
+
+    class PassingCase(Element):
+        def find(self, *args):
+            pytest.fail("searched for a child of an empty testcase")
+
+    suite = Element("testsuite")
+    suite.append(PassingCase("testcase"))
+    monkeypatch.setattr(_tests.ET, "fromstring", lambda content: suite)
+    assert _tests._parse_junit_xml(b"", "a.xml")["passed"] == 1

@@ -1,19 +1,20 @@
 """MCPServer instance and lifespan management."""
 
-import asyncio
 import concurrent.futures
 import logging
 import sys
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from importlib.metadata import PackageNotFoundError, version
+from urllib.request import Request
 
 import httpx
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from .auth import kerberos_auth
 from .config import Config
-from .helpers import AppContext, is_ssl_error
+from .helpers import AppContext
 
 # Logging (stderr only — mandatory for stdio transport)
 logging.basicConfig(
@@ -22,6 +23,33 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 log = logging.getLogger("zuul-mcp")
+
+
+class _ScopedCookieJar(CookieJar):
+    """Guard expiry against unrelated hosts on Python versions affected by CVE-2026-124249."""
+
+    def __init__(self) -> None:
+        self._domains = DefaultCookiePolicy()
+        super().__init__(self._domains)
+        self._source = ContextVar[Request | None]("cookie_source", default=None)
+
+    def make_cookies(self, response, request):
+        # Older CookieJar parsers call clear() before consulting the cookie policy.
+        token = self._source.set(request)
+        try:
+            return super().make_cookies(response, request)
+        finally:
+            self._source.reset(token)
+
+    def clear(self, domain=None, path=None, name=None):
+        request = self._source.get()
+        if (
+            request is not None
+            and domain is not None
+            and not self._domains.domain_return_ok(domain, request)
+        ):
+            return
+        super().clear(domain, path, name)
 
 
 class _BearerAuth(httpx.Auth):
@@ -69,45 +97,15 @@ async def lifespan(server: MCPServer):
             timeout=config.timeout,
             follow_redirects=True,
             verify=config.verify_ssl,
+            cookies=_ScopedCookieJar(),
         ) as client,
         httpx.AsyncClient(
             timeout=config.timeout,
             follow_redirects=True,
             verify=config.verify_ssl,
+            cookies=_ScopedCookieJar(),
         ) as log_client,
     ):
-        if config.use_kerberos:
-            max_retries = 3
-            for attempt in range(max_retries):
-                try:
-                    await kerberos_auth(client, config.base_url)
-                    break
-                except httpx.ConnectError as e:
-                    if is_ssl_error(e):
-                        raise RuntimeError(
-                            "SSL certificate verification failed during Kerberos authentication. "
-                            "Set ZUUL_VERIFY_SSL=false for self-signed certificates"
-                        ) from e
-                    if attempt >= max_retries - 1:
-                        log.error("Kerberos auth failed after %d attempts: %s", max_retries, e)
-                        raise
-                    last_err: Exception = e
-                except Exception as e:
-                    if attempt >= max_retries - 1:
-                        log.error("Kerberos auth failed after %d attempts: %s", max_retries, e)
-                        raise
-                    last_err = e
-                # Retry with increasing delay (5s, 10s)
-                delay = 5 * (attempt + 1)
-                log.warning(
-                    "Kerberos auth failed (attempt %d/%d): %s. Retrying in %ds",
-                    attempt + 1,
-                    max_retries,
-                    last_err,
-                    delay,
-                )
-                await asyncio.sleep(delay)
-
         # Remove write tools when in read-only mode (default).
         # Autohold tools stay discoverable. _api_mutate blocks both writes
         # in read-only mode before sending a request to Zuul.
@@ -135,7 +133,7 @@ async def lifespan(server: MCPServer):
                     log.warning("Cannot disable unknown tool: %s", name)
             log.info("Tools disabled: %s", ", ".join(config.disabled_tools))
 
-        log.info("Zuul MCP connected to %s", config.base_url)
+        log.info("Zuul MCP ready")
         try:
             yield AppContext(
                 client=client,
@@ -147,10 +145,14 @@ async def lifespan(server: MCPServer):
             executor.shutdown(wait=False, cancel_futures=True)
 
 
-try:
-    _version = version("mcp-zuul")
-except PackageNotFoundError:
-    _version = "0.0.0-dev"
+def _package_version() -> str:
+    try:
+        return version("mcp-zuul")
+    except PackageNotFoundError:
+        return "0.0.0-dev"
+
+
+_version = _package_version()
 
 mcp = MCPServer(
     "zuul-ci",

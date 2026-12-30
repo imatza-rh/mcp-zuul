@@ -7,6 +7,17 @@ from dataclasses import dataclass
 log = logging.getLogger("zuul-mcp")
 
 
+def _log_limit(name: str, default: int, minimum: int = 1) -> int:
+    message = f"{name} must be an integer >= {minimum}"
+    try:
+        value = int(os.environ.get(name, str(default)))
+    except ValueError:
+        raise ValueError(message) from None
+    if value < minimum:
+        raise ValueError(message)
+    return value
+
+
 @dataclass
 class Config:
     """Server configuration loaded from environment variables.
@@ -28,6 +39,10 @@ class Config:
     port: int
     read_only: bool
     logjuicer_url: str | None
+    log_budget_mib: int = 150
+    log_max_active: int = 5
+    log_max_queue: int = 10
+    log_deadline: int = 300
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -87,5 +102,9 @@ class Config:
             host=os.environ.get("MCP_HOST", "127.0.0.1"),
             port=port,
             read_only=os.environ.get("ZUUL_READ_ONLY", "true").lower() != "false",
+            log_budget_mib=_log_limit("ZUUL_LOG_BUDGET_MIB", cls.log_budget_mib),
+            log_max_active=_log_limit("ZUUL_LOG_MAX_ACTIVE", cls.log_max_active),
+            log_max_queue=_log_limit("ZUUL_LOG_MAX_QUEUE", cls.log_max_queue, minimum=0),
+            log_deadline=_log_limit("ZUUL_LOG_DEADLINE", cls.log_deadline),
             logjuicer_url=os.environ.get("LOGJUICER_URL", "").rstrip("/") or None,
         )

@@ -1,9 +1,12 @@
 """Shared constants, annotations, and helpers used across tool sub-modules."""
 
+import functools
 import json
 import logging
 import re
 import zlib
+from collections.abc import Callable, Coroutine
+from typing import Any
 from urllib.parse import urlparse
 
 import httpx
@@ -34,12 +37,26 @@ __all__ = [
     "_grep_log_context",
     "_parse_playbooks",
     "_smart_truncate",
+    "log_request",
     "parse_playbooks",
 ]
 
 log = logging.getLogger("zuul-mcp")
 
 _MAX_DECOMPRESS_BYTES = 10 * 1024 * 1024  # 10 MB cap for decompressed text logs
+
+
+def log_request(
+    func: Callable[..., Coroutine[Any, Any, str]],
+) -> Callable[..., Coroutine[Any, Any, str]]:
+    """Own any log reservation until this tool and its workers have finished."""
+
+    @functools.wraps(func)
+    async def wrapper(ctx: Context, *args: Any, **kwargs: Any) -> str:
+        with app(ctx).log_capacity.request():
+            return await func(ctx, *args, **kwargs)
+
+    return wrapper
 
 
 def _decompress_gzip(data: bytes, max_bytes: int = _MAX_DECOMPRESS_BYTES) -> tuple[bytes, bool]:
@@ -182,45 +199,45 @@ async def _fetch_job_output(ctx: Context, log_url: str) -> tuple[list[dict], lis
     Returns (playbooks, failed_tasks, json_ok).
     """
     a = app(ctx)
-    playbooks: list[dict] = []
-    failed_tasks: list[dict] = []
+
+    async def read_candidate(suffix: str) -> Any:
+        # Release the response and decompressed bytes before fetching a fallback.
+        resp = await fetch_log_url(a, log_url.rstrip("/") + "/" + suffix)
+        if resp.status_code != 200:
+            return None
+        # A prefix ending on a valid JSON boundary is still incomplete.
+        if resp.extensions.get("truncated") or len(resp.content) >= _MAX_JSON_LOG_BYTES:
+            log.info(
+                "job-output.json truncated at %d bytes, falling back to text",
+                len(resp.content),
+            )
+            return None
+        content = resp.content
+        # Decompress file-level gzip (some log servers return raw gzip
+        # bytes without Content-Encoding header, so httpx doesn't
+        # auto-decompress). _decompress_gzip detects via magic bytes
+        # and caps decompressed size. ValueError = corrupt gzip.
+        if suffix.endswith(".gz"):
+            try:
+                content, gz_truncated = _decompress_gzip(content, _MAX_JSON_LOG_BYTES)
+            except ValueError:
+                log.info("Corrupted file-level gzip, trying next suffix")
+                return None
+            if gz_truncated:
+                log.info("Incomplete or oversized gzip job output, skipping")
+                return None
+        return json.loads(content)
+
     for suffix in ("job-output.json.gz", "job-output.json"):
         try:
-            resp = await fetch_log_url(a, log_url.rstrip("/") + "/" + suffix)
-            if resp.status_code != 200:
-                continue
-            # A prefix ending on a valid JSON boundary is still incomplete.
-            if resp.extensions.get("truncated") or len(resp.content) >= _MAX_JSON_LOG_BYTES:
-                log.info(
-                    "job-output.json truncated at %d bytes, falling back to text",
-                    len(resp.content),
-                )
-                continue
-            content = resp.content
-            # Decompress file-level gzip (some log servers return raw gzip
-            # bytes without Content-Encoding header, so httpx doesn't
-            # auto-decompress). _decompress_gzip detects via magic bytes
-            # and caps decompressed size. ValueError = corrupt gzip.
-            if suffix.endswith(".gz"):
-                try:
-                    content, gz_truncated = _decompress_gzip(content, _MAX_JSON_LOG_BYTES)
-                except ValueError:
-                    log.info("Corrupted file-level gzip, trying next suffix")
-                    continue
-                if gz_truncated:
-                    log.info("Incomplete or oversized gzip job output, skipping")
-                    continue
-            data = json.loads(content)
+            data = await read_candidate(suffix)
             if isinstance(data, list):
                 playbooks, failed_tasks = parse_playbooks(data)
                 return playbooks, failed_tasks, True
-        except (
-            httpx.DecodingError,
-            json.JSONDecodeError,
-            UnicodeDecodeError,
-        ):
+            del data
+        except (httpx.DecodingError, json.JSONDecodeError, UnicodeDecodeError):
             continue
-    return playbooks, failed_tasks, False
+    return [], [], False
 
 
 class TimeFilters:

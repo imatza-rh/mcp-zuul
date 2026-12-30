@@ -148,14 +148,17 @@ class TestApiKerberosReauth:
             # Simulate auth taking some time
             await asyncio.sleep(0.05)
 
+        # Both requests must be in flight before the first refresh starts.
+        barrier = asyncio.Barrier(2)
         call_index = 0
 
-        def response_factory(request):
+        async def response_factory(request):
             nonlocal call_index
             call_index += 1
             # First two calls (one per coroutine) return 401
             # All subsequent calls return 200
             if call_index <= 2:
+                await asyncio.wait_for(barrier.wait(), 2)
                 return httpx.Response(401, text="Unauthorized")
             return httpx.Response(200, json={"ok": True})
 
@@ -276,12 +279,14 @@ class TestApiMutateKerberosReauth:
             reauth_count += 1
             await asyncio.sleep(0.05)
 
+        barrier = asyncio.Barrier(2)
         call_index = 0
 
-        def response_factory(request):
+        async def response_factory(request):
             nonlocal call_index
             call_index += 1
             if call_index <= 2:
+                await asyncio.wait_for(barrier.wait(), 2)
                 return httpx.Response(401, text="Unauthorized")
             return httpx.Response(200, json={"status": "ok"})
 

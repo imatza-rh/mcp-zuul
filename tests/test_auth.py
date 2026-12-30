@@ -61,7 +61,15 @@ def mock_gssapi():
 
 
 class TestKerberosAuth:
-    async def test_successful_auth(self, mock_gssapi):
+    @pytest.mark.parametrize(
+        ("challenge", "expected_input"),
+        [
+            ("Negotiate", None),
+            ("Negotiate AQI=", b"\x01\x02"),
+            ('Basic realm="a, Negotiate fake", nEgOtIaTe   AQID, Bearer', b"\x01\x02\x03"),
+        ],
+    )
+    async def test_successful_auth(self, mock_gssapi, challenge, expected_input):
         from mcp_zuul.auth import kerberos_auth
 
         mock_ctx = MagicMock()
@@ -72,18 +80,19 @@ class TestKerberosAuth:
         client.get = AsyncMock(
             side_effect=[
                 httpx.Response(302, headers={"location": "https://sso.example.com/auth"}),
-                httpx.Response(401, headers={"www-authenticate": "Negotiate"}),
+                httpx.Response(401, headers={"www-authenticate": challenge}),
                 httpx.Response(
                     302,
                     headers={"location": "https://zuul.example.com/callback?code=abc"},
                 ),
                 httpx.Response(200),
-                httpx.Response(200),  # verification GET
+                httpx.Response(200, json=[]),  # verification GET
             ]
         )
 
         await kerberos_auth(client, "https://zuul.example.com")
 
+        mock_ctx.step.assert_called_once_with(expected_input)
         # Verify SPNEGO token was sent in the auth request
         calls = client.get.call_args_list
         auth_call = calls[2]
@@ -132,7 +141,7 @@ class TestKerberosAuth:
                     },
                 )
             # Verification GET after auth
-            return httpx.Response(200)
+            return httpx.Response(200, json=[])
 
         client = AsyncMock(spec=httpx.AsyncClient)
         client.headers = {}
@@ -157,7 +166,7 @@ class TestKerberosAuth:
         client.get = AsyncMock(
             side_effect=[
                 httpx.Response(200),  # initial GET: session valid
-                httpx.Response(200),  # verification GET
+                httpx.Response(200, json=[]),  # verification GET
             ]
         )
 
@@ -179,7 +188,7 @@ class TestKerberosAuth:
                 httpx.Response(200),  # SSO 200 → early-return path with oidc_params
                 # _acquire_admin_jwt: malformed 302 → crash
                 httpx.Response(302),
-                httpx.Response(200),  # verification GET: session valid
+                httpx.Response(200, json=[]),  # verification GET: session valid
             ]
         )
 
@@ -213,16 +222,33 @@ class TestKerberosAuth:
         with pytest.raises(RuntimeError, match=r"expected 401 Negotiate.*got 403"):
             await kerberos_auth(client, "https://zuul.example.com")
 
-    async def test_wrong_auth_scheme(self, mock_gssapi):
+    @pytest.mark.parametrize("challenge", ["Basic realm=test", 'Basic realm="a, Negotiate fake"'])
+    async def test_wrong_auth_scheme(self, mock_gssapi, challenge):
         from mcp_zuul.auth import kerberos_auth
 
         client = AsyncMock(spec=httpx.AsyncClient)
         client.get = AsyncMock(
-            return_value=httpx.Response(401, headers={"www-authenticate": "Basic realm=test"})
+            return_value=httpx.Response(401, headers={"www-authenticate": challenge})
         )
 
         with pytest.raises(RuntimeError, match="did not offer Negotiate"):
             await kerberos_auth(client, "https://zuul.example.com")
+
+    @pytest.mark.parametrize(
+        "token", ["AQ!I=", "AQI", "AQI=secret", "AQI= secret", "AQI=\tsecret", "AQID===="]
+    )
+    async def test_invalid_challenge_stops_before_gssapi(self, mock_gssapi, token):
+        from mcp_zuul.auth import kerberos_auth
+
+        client = AsyncMock(spec=httpx.AsyncClient)
+        headers = [("WWW-Authenticate", "Basic"), ("WWW-Authenticate", f"Negotiate {token}")]
+        client.get = AsyncMock(return_value=httpx.Response(401, headers=headers))
+
+        with pytest.raises(RuntimeError, match=r"^Kerberos auth: invalid Negotiate challenge$"):
+            await kerberos_auth(client, "https://zuul.example.com")
+
+        mock_gssapi.SecurityContext.assert_not_called()
+        client.get.assert_awaited_once()
 
     async def test_spnego_failure(self, mock_gssapi):
         from mcp_zuul.auth import kerberos_auth
@@ -272,7 +298,7 @@ class TestKerberosAuth:
             side_effect=[
                 httpx.Response(401, headers={"www-authenticate": "Negotiate"}),
                 httpx.Response(200),
-                httpx.Response(200),  # verification GET
+                httpx.Response(200, json=[]),  # verification GET
             ]
         )
 
@@ -324,7 +350,7 @@ class TestKerberosAuth:
                 httpx.Response(200),  # SPNEGO accepted
                 # _acquire_admin_jwt: SSO returns malformed 302 (no Location)
                 httpx.Response(302),
-                httpx.Response(200),  # verification GET: session is valid
+                httpx.Response(200, json=[]),  # verification GET: session is valid
             ]
         )
 
@@ -528,8 +554,11 @@ class TestAcquireAdminJwt:
 
         assert client.headers["authorization"] == "Bearer jwt-after-renego"
 
-    async def test_spnego_failure_in_jwt_flow_degrades_gracefully(self, mock_gssapi):
-        """GSSError during JWT re-negotiate logs warning and returns."""
+    @pytest.mark.parametrize("challenge", ["Negotiate", "Negotiate AQI= secret"])
+    async def test_spnego_failure_in_jwt_flow_degrades_gracefully(
+        self, mock_gssapi, challenge, caplog
+    ):
+        """Malformed input or a GSSAPI failure leaves the established session intact."""
         from mcp_zuul.auth import _acquire_admin_jwt
 
         mock_ctx = MagicMock()
@@ -541,7 +570,7 @@ class TestAcquireAdminJwt:
         client.get = AsyncMock(
             side_effect=[
                 httpx.Response(302, headers={"location": "https://sso.example.com/negotiate"}),
-                httpx.Response(401, headers={"www-authenticate": "Negotiate"}),
+                httpx.Response(401, headers={"www-authenticate": challenge}),
             ]
         )
 
@@ -549,6 +578,10 @@ class TestAcquireAdminJwt:
             client, self._CLIENT_ID, self._REDIRECT_URI, self._TOKEN_URL, self._AUTHORIZE_URL
         )
 
+        if challenge != "Negotiate":
+            mock_gssapi.SecurityContext.assert_not_called()
+        assert "secret" not in caplog.text
+        assert "SPNEGO re-negotiate failed" in caplog.text
         assert "authorization" not in client.headers
         client.post.assert_not_called()
 
