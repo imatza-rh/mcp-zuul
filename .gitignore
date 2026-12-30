@@ -5,7 +5,6 @@ dist/
 build/
 .venv/
 .env
-uv.lock
 .claude/
 .coverage
 coverage.xml

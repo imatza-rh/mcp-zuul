@@ -922,6 +922,69 @@ class TestUrlEncodedPathTraversal:
 
 class TestRedosPreValidation:
     @respx.mock
+    async def test_overlong_grep_rejected_before_fetch_or_auto_fix(self, mock_ctx):
+        # Shell pipe conversion would shorten this 513-character pattern.
+        result = json.loads(await get_build_log(mock_ctx, "b1", grep=r"a\|" * 171))
+        assert "512" in result["error"]
+        assert not respx.calls
+
+    @respx.mock
+    async def test_grep_at_limit_preserves_case_insensitive_search_and_line_cap(self, mock_ctx):
+        url = make_build()["log_url"]
+        pattern = "x" * 512
+        text = "prefix " + pattern.upper() + "\n" + "a" * 1000 + pattern
+        respx.get(url + "job-output.txt").mock(return_value=httpx.Response(200, text=text))
+
+        result = json.loads(await get_build_log(mock_ctx, direct_log_url=url, grep=pattern))
+        assert result["matched"] == 1
+        assert result["lines"][0]["n"] == 1
+
+    @pytest.mark.parametrize("pattern", [r"error(?=:)", r"(error) \1"])
+    @respx.mock
+    async def test_grep_never_falls_back_to_python_re(self, mock_ctx, pattern):
+        url = make_build()["log_url"]
+        respx.get(url + "job-output.txt").mock(
+            return_value=httpx.Response(200, text="error: error error")
+        )
+
+        result = json.loads(await get_build_log(mock_ctx, direct_log_url=url, grep=pattern))
+        assert result["error"].startswith("Invalid regex:")
+
+    @respx.mock
+    async def test_line_range_still_takes_priority_over_grep(self, mock_ctx):
+        url = make_build()["log_url"]
+        respx.get(url + "job-output.txt").mock(return_value=httpx.Response(200, text="ok\n"))
+        result = json.loads(
+            await get_build_log(mock_ctx, direct_log_url=url, start_line=1, grep="x" * 513)
+        )
+        assert result["lines"] == [{"n": 1, "text": "ok"}]
+
+    @respx.mock
+    async def test_grep_worker_stops_at_deadline(self, mock_ctx, monkeypatch):
+        url = make_build()["log_url"]
+        respx.get(url + "job-output.txt").mock(return_value=httpx.Response(200, text="ok\nok\n"))
+        # Submit at 0s, scan the first line at 1s, then exceed the 10s budget.
+        ticks = iter([0.0, 1.0, 11.0])
+        monkeypatch.setattr("mcp_zuul.tools._logs.monotonic", ticks.__next__)
+        result = json.loads(await get_build_log(mock_ctx, direct_log_url=url, grep="ok"))
+        assert "timed out" in result["error"]
+
+    @respx.mock
+    async def test_grep_counts_all_matches_and_marks_context_past_cap(self, mock_ctx):
+        url = make_build()["log_url"]
+        text = "ok\nERROR\nerror\nerr\nfailed=0\nerror\n"
+        respx.get(url + "job-output.txt").mock(return_value=httpx.Response(200, text=text))
+        result = json.loads(
+            await get_build_log(
+                mock_ctx, direct_log_url=url, grep="(err|error)+|failed", max_matches=1, context=1
+            )
+        )
+        assert result["matched"] == 4
+        assert result["truncated_matches"] == 3
+        assert result["noise_filtered"] == 1
+        assert [row["match"] for row in result["blocks"][0]] == [False, True, True]
+
+    @respx.mock
     async def test_nested_plus_plus_rejected(self, mock_ctx):
         """Pattern (a+)+ should be rejected before compilation."""
         build = make_build()

@@ -1,8 +1,10 @@
 """Tests for test results parsing (get_build_test_results)."""
 
+import asyncio
 import json
 
 import httpx
+import pytest
 import respx
 
 from mcp_zuul.tools import get_build_test_results
@@ -116,13 +118,16 @@ class TestGetBuildTestResults:
         assert suite["failures"][0]["name"] == "test_fail_0"
         assert suite["failures"][0]["message"] == "assert False"
 
+    @pytest.mark.parametrize("status, expected", [(404, "all_passed"), (200, "partial")])
     @respx.mock
-    async def test_no_manifest_falls_back(self, mock_ctx):
+    async def test_missing_or_malformed_manifest_falls_back(self, mock_ctx, status, expected):
         build = make_build(uuid="fb-uuid")
         respx.get("https://zuul.example.com/api/tenant/test-tenant/build/fb-uuid").mock(
             return_value=httpx.Response(200, json=build)
         )
-        respx.get(f"{build['log_url']}zuul-manifest.json").mock(return_value=httpx.Response(404))
+        respx.get(f"{build['log_url']}zuul-manifest.json").mock(
+            return_value=httpx.Response(status, json={})
+        )
         # Fallback path exists
         respx.get(
             f"{build['log_url']}controller/ci-framework-data/tests/test_operator/"
@@ -134,8 +139,10 @@ class TestGetBuildTestResults:
             "tobiko-tests-tobiko/tobiko_results.xml"
         ).mock(return_value=httpx.Response(404))
         result = json.loads(await get_build_test_results(mock_ctx, uuid="fb-uuid"))
+        assert result["status"] == expected
         assert result["suite_count"] == 1
         assert result["totals"]["tests"] == 3
+        assert len(respx.calls) == 4  # build, manifest, two fallback requests
 
     @respx.mock
     async def test_no_results_found(self, mock_ctx):
@@ -221,6 +228,7 @@ class TestGetBuildTestResults:
         result = json.loads(await get_build_test_results(mock_ctx, uuid="non-junit"))
         assert "error" in result
         assert "none contained valid" in result["error"]
+        assert result["status"] == "partial"
 
     async def test_no_log_url_completed(self, mock_ctx):
         """Completed build with no log_url should mention lost/aborted logs."""
@@ -417,3 +425,166 @@ class TestGetBuildTestResults:
         assert result["totals"]["tests"] == 15
         assert result["totals"]["passed"] == 13
         assert result["totals"]["failed"] == 2
+
+
+@respx.mock
+async def test_ten_file_budget_marks_totals_partial(mock_ctx):
+    build = make_build()
+    url = build["log_url"]
+    respx.get("https://zuul.example.com/api/tenant/test-tenant/build/build-uuid-1").mock(
+        return_value=httpx.Response(200, json=build)
+    )
+    manifest = {"tree": [{"name": f"test-{n}.xml"} for n in range(12)]}
+    respx.get(url + "zuul-manifest.json").mock(return_value=httpx.Response(200, json=manifest))
+    for n in range(10):
+        respx.get(url + f"test-{n}.xml").mock(return_value=httpx.Response(200, text=_junit_xml()))
+    result = json.loads(await get_build_test_results(mock_ctx, uuid="build-uuid-1"))
+    assert len(respx.calls) == 12
+    assert result["status"] == "partial"
+    assert result["totals"]["tests"] == 30
+
+
+@respx.mock
+async def test_mixed_report_failures_keep_complete_totals_and_details(mock_ctx):
+    build = make_build()
+    url = build["log_url"]
+    respx.get("https://zuul.example.com/api/tenant/test-tenant/build/build-uuid-1").mock(
+        return_value=httpx.Response(200, json=build)
+    )
+    reports = {
+        "test-pass.xml": httpx.Response(200, text=_junit_xml(tests=6, skipped=2)),
+        "test-timeout.xml": httpx.ReadTimeout("report timed out"),
+        "test-unavailable.xml": httpx.Response(503),
+        "test-fail.xml": httpx.Response(200, text=_junit_xml(tests=3, failures=1, errors=1)),
+    }
+    manifest = {"tree": [{"name": name} for name in reports]}
+    respx.get(url + "zuul-manifest.json").mock(return_value=httpx.Response(200, json=manifest))
+    for name, response in reports.items():
+        respx.get(url + name).mock(side_effect=[response])
+
+    result = json.loads(await get_build_test_results(mock_ctx, uuid="build-uuid-1"))
+    assert result["status"] == "partial"
+    assert result["suite_count"] == 2
+    assert result["totals"] == {"tests": 9, "passed": 5, "skipped": 2, "failed": 1, "errored": 1}
+    (suite,) = result["test_suites"]
+    assert suite["file"] == "test-fail.xml"
+    assert [failure["name"] for failure in suite["failures"]] == ["test_fail_0", "test_err_0"]
+
+
+@respx.mock
+async def test_cancelled_report_batch_releases_downloads_and_allows_retry(mock_ctx, monkeypatch):
+    from mcp_zuul.tools import _tests
+
+    build = make_build()
+    respx.get("https://zuul.example.com/api/tenant/test-tenant/build/build-uuid-1").mock(
+        return_value=httpx.Response(200, json=build)
+    )
+    manifest = {"tree": [{"name": f"test-{i}.xml"} for i in range(10)]}
+    started = asyncio.Event()
+    release = asyncio.Event()
+    active = peak = 0
+
+    async def fetch(a, url, *, max_bytes=None):
+        nonlocal active, peak
+        if url.endswith("zuul-manifest.json"):
+            return httpx.Response(200, json=manifest)
+        active += 1
+        peak = max(peak, active)
+        started.set()
+        try:
+            await release.wait()
+            return httpx.Response(200, text=_junit_xml())
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(_tests, "fetch_log_url", fetch)
+    batch = asyncio.create_task(get_build_test_results(mock_ctx, uuid="build-uuid-1"))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+    finally:
+        batch.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await batch
+    assert active == 0
+    assert 1 < peak <= 5
+
+    release.set()
+    result = json.loads(await get_build_test_results(mock_ctx, uuid="build-uuid-1"))
+    assert result["status"] == "all_passed"
+    assert result["suite_count"] == 10
+    assert result["totals"]["tests"] == 30
+
+
+@pytest.mark.parametrize("truncated", ["zuul-manifest.json", "test.xml"])
+async def test_incomplete_download_excludes_parseable_prefix(mock_ctx, monkeypatch, truncated):
+    from mcp_zuul.tools import _tests
+
+    async def fetch(a, url, *, max_bytes=None):
+        extensions = {"truncated": url.endswith(truncated)}
+        if url.endswith("zuul-manifest.json"):
+            return httpx.Response(200, json=_manifest_with_xml("test.xml"), extensions=extensions)
+        assert max_bytes == 5 * 1024 * 1024 + 1
+        return httpx.Response(200, text=_junit_xml(), extensions=extensions)
+
+    monkeypatch.setattr(_tests, "fetch_log_url", fetch)
+    data = await _tests._load_test_results(_tests.app(mock_ctx), "https://logs.example.com")
+    assert data == {"status": "partial"}
+
+
+@respx.mock
+async def test_invalid_manifest_url_marks_results_partial(mock_ctx):
+    from mcp_zuul.tools import _tests
+
+    base = "https://logs.example.com"
+    respx.get(base + "/zuul-manifest.json").mock(side_effect=httpx.InvalidURL("invalid URL"))
+    assert await _tests._load_test_results(_tests.app(mock_ctx), base) == {"status": "partial"}
+
+
+@respx.mock
+async def test_oversized_xml_is_skipped_without_parsing_a_prefix(mock_ctx, monkeypatch):
+    from mcp_zuul.tools import _tests
+
+    build = make_build()
+    url = build["log_url"]
+    respx.get("https://zuul.example.com/api/tenant/test-tenant/build/build-uuid-1").mock(
+        return_value=httpx.Response(200, json=build)
+    )
+    xml = _junit_xml()
+    monkeypatch.setattr(_tests, "_MAX_XML_BYTES", len(xml))
+    manifest = {"tree": [{"name": "test-a.xml"}, {"name": "test-b.xml"}]}
+    respx.get(url + "zuul-manifest.json").mock(return_value=httpx.Response(200, json=manifest))
+    respx.get(url + "test-a.xml").mock(return_value=httpx.Response(200, text=xml))
+    respx.get(url + "test-b.xml").mock(return_value=httpx.Response(200, text=xml + " "))
+    result = json.loads(await get_build_test_results(mock_ctx, uuid="build-uuid-1"))
+    assert result["status"] == "partial"
+    assert result["totals"]["tests"] == 3
+
+
+def test_mixed_direct_and_nested_testcases_counted_once():
+    from mcp_zuul.tools._tests import _parse_junit_xml
+
+    xml = """<testsuites>
+        <testsuite name="parent" time="5">
+            <testcase name="pass"/>
+            <testsuite name="child" time="3">
+                <testcase name="nested"><failure message="failed"/></testcase>
+            </testsuite>
+        </testsuite>
+        <testsuite name="sibling" time="1"><testcase name="skip"><skipped/></testcase></testsuite>
+    </testsuites>"""
+    suite = _parse_junit_xml(xml, "tests/a.xml")
+    assert suite["tests"] == 3
+    assert suite["passed"] == suite["skipped"] == suite["failed"] == 1
+    assert suite["failures"] == [{"name": "nested", "message": "failed", "time": 0.0}]
+    assert suite["time"] == 6
+
+
+def test_failure_detail_limit_does_not_change_totals():
+    from mcp_zuul.tools._tests import _parse_junit_xml
+
+    suite = _parse_junit_xml(_junit_xml(tests=65, failures=48, errors=12), "tests/a.xml")
+    assert suite["failed"] == 48
+    assert suite["errored"] == 12
+    assert suite["passed"] == 5
+    assert len(suite["failures"]) == 50
+    assert suite["truncated_failures"] == 10

@@ -1,8 +1,10 @@
 """JUnit XML test results parsing tools."""
 
 import asyncio
-import contextlib
 import json
+import math
+from collections.abc import Iterator
+from itertools import islice
 from typing import Any
 
 import defusedxml.ElementTree as ET
@@ -10,41 +12,43 @@ import httpx
 from mcp.server.mcpserver import Context
 
 from ..errors import handle_errors
-from ..helpers import api, app, clean, error, fetch_log_url, safepath
+from ..helpers import AppContext, api, app, clean, error, fetch_log_url, safepath
 from ..server import mcp
 from ._common import _READ_ONLY, _no_log_url_error, _resolve
 
+_MAX_XML_FILES = 10
+_MAX_FAILURES = 50
 _MAX_XML_BYTES = 5 * 1024 * 1024  # 5 MB per XML file
 
 
-def _find_test_xmls(tree: list, path: str = "") -> list[str]:
+def _find_test_xmls(tree: list, path: str = "") -> Iterator[str]:
     """Walk zuul-manifest.json tree to find JUnit XML test result files."""
-    results = []
+    if not isinstance(tree, list):
+        raise ValueError("Expected a list of manifest entries")
     for item in tree:
-        name = item.get("name", "")
+        name = item["name"]
         full = f"{path}/{name}" if path else name
         if (
             name.endswith(".xml")
             and "test" in full.lower()
-            and not name.endswith(".yaml")
             and "must-gather" not in full
             and "crd" not in full.lower()
         ):
-            results.append(full)
+            yield full
         if "children" in item:
-            results.extend(_find_test_xmls(item["children"], full))
-    return results
+            yield from _find_test_xmls(item["children"], full)
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
     """Convert to float, returning default on failure."""
     try:
-        return float(val)
+        number = float(val)
+        return number if math.isfinite(number) else default
     except (ValueError, TypeError):
         return default
 
 
-def _parse_junit_xml(content: str, file_path: str) -> dict | None:
+def _parse_junit_xml(content: str | bytes, file_path: str) -> dict | None:
     """Parse a JUnit XML file and return structured test results."""
     try:
         root = ET.fromstring(content)
@@ -55,7 +59,7 @@ def _parse_junit_xml(content: str, file_path: str) -> dict | None:
     if root.tag not in ("testsuite", "testsuites"):
         return None
 
-    # Handle testsuites wrapper
+    # Top-level suite times include nested suites. Walk their testcases once.
     suites = root.findall("testsuite") if root.tag == "testsuites" else [root]
 
     all_passed = 0
@@ -66,44 +70,36 @@ def _parse_junit_xml(content: str, file_path: str) -> dict | None:
     total_time = 0.0
 
     for suite in suites:
-        for tc in suite.findall("testcase"):
+        for tc in suite.iter("testcase"):
             skip_el = tc.find("skipped")
             fail_el = tc.find("failure")
             err_el = tc.find("error")
             if skip_el is not None:
                 all_skipped += 1
-            elif fail_el is not None:
+                continue
+            if fail_el is not None:
                 all_failed += 1
-                all_failures.append(
-                    clean(
-                        {
-                            "name": tc.get("name", "")[:200],
-                            "classname": tc.get("classname") or None,
-                            "time": _safe_float(tc.get("time", 0)),
-                            "message": (fail_el.get("message") or "")[:500] or None,
-                            "type": fail_el.get("type") or None,
-                        }
-                    )
-                )
+                detail = fail_el
             elif err_el is not None:
                 all_errored += 1
+                detail = err_el
+            else:
+                all_passed += 1
+                continue
+            if len(all_failures) < _MAX_FAILURES:
                 all_failures.append(
                     clean(
                         {
                             "name": tc.get("name", "")[:200],
-                            "classname": tc.get("classname") or None,
+                            "classname": tc.get("classname", "")[:200],
                             "time": _safe_float(tc.get("time", 0)),
-                            "message": (err_el.get("message") or "")[:500] or None,
-                            "type": err_el.get("type") or None,
-                            "error": True,
+                            "message": detail.get("message", "")[:500],
+                            "type": detail.get("type", "")[:200],
+                            "error": True if detail is err_el else None,
                         }
                     )
                 )
-            else:
-                all_passed += 1
-
-        with contextlib.suppress(ValueError, TypeError):
-            total_time += float(suite.get("time", 0))
+        total_time += _safe_float(suite.get("time", 0))
 
     total = all_passed + all_skipped + all_failed + all_errored
     if total == 0:
@@ -112,16 +108,91 @@ def _parse_junit_xml(content: str, file_path: str) -> dict | None:
     return clean(
         {
             "file": file_path,
-            "name": suites[0].get("name") or None,
+            "name": suites[0].get("name", "")[:200],
             "tests": total,
             "passed": all_passed,
             "skipped": all_skipped,
             "failed": all_failed,
             "errored": all_errored,
-            "time": round(total_time, 2),
+            # Even finite suite durations can overflow when summed.
+            "time": round(_safe_float(total_time), 2),
             "failures": all_failures or None,
+            "truncated_failures": (all_failed + all_errored - len(all_failures)) or None,
         }
     )
+
+
+async def _discover_test_xmls(a: AppContext, base: str) -> tuple[list[str], bool]:
+    """Keep only candidate paths so the manifest can be released before downloading XML."""
+    paths: list[str] = []
+    try:
+        manifest = await fetch_log_url(a, f"{base}/zuul-manifest.json")
+        if manifest.status_code != 200:
+            return [], manifest.status_code != 404
+        if manifest.extensions.get("truncated"):
+            return [], True
+        # One extra candidate tells us when the report is incomplete.
+        paths.extend(islice(_find_test_xmls(manifest.json()["tree"]), _MAX_XML_FILES + 1))
+    except (
+        httpx.HTTPError,
+        httpx.InvalidURL,
+        ValueError,
+        KeyError,
+        AttributeError,
+        TypeError,
+        RecursionError,
+    ):
+        return paths, True
+    return paths[:_MAX_XML_FILES], len(paths) > _MAX_XML_FILES
+
+
+async def _load_test_results(a: AppContext, base: str, *, fallback: bool = False) -> dict[str, Any]:
+    """Fetch each candidate once. Report totals only for complete, parsed files."""
+    paths, partial = await _discover_test_xmls(a, base)
+    probing = not paths and fallback
+    if probing:
+        paths = [
+            "controller/ci-framework-data/tests/test_operator/tempest-tests-tempest/tempest_results.xml",
+            "controller/ci-framework-data/tests/test_operator/tobiko-tests-tobiko/tobiko_results.xml",
+        ]
+
+    sem = asyncio.Semaphore(5)
+
+    async def fetch_suite(path: str) -> tuple[dict | None, bool]:
+        """Return the parsed suite and whether an expected report was skipped."""
+        async with sem:
+            try:
+                response = await fetch_log_url(a, f"{base}/{path}", max_bytes=_MAX_XML_BYTES + 1)
+                if probing and response.status_code == 404:
+                    return None, False
+                if (
+                    response.status_code != 200
+                    or response.extensions.get("truncated")
+                    or len(response.content) > _MAX_XML_BYTES
+                ):
+                    return None, True
+                # Parse inside the semaphore. No raw XML retained by gather.
+                suite = await asyncio.to_thread(_parse_junit_xml, response.content, path)
+                return suite, suite is None
+            except (httpx.HTTPError, httpx.InvalidURL, ValueError, LookupError):
+                return None, True
+
+    reports = await asyncio.gather(*(fetch_suite(p) for p in paths))
+    partial = partial or any(skipped for _, skipped in reports)
+    suites = [suite for suite, _ in reports if suite is not None]
+    if not suites:
+        return {"status": "partial" if partial else "no_tests"}
+    totals = {
+        key: sum(suite[key] for suite in suites)
+        for key in ("tests", "passed", "skipped", "failed", "errored")
+    }
+    status = "has_failures" if totals["failed"] or totals["errored"] else "all_passed"
+    return {
+        "status": "partial" if partial else status,
+        "suite_count": len(suites),
+        "totals": totals,
+        "test_suites": suites,
+    }
 
 
 @mcp.tool(title="Test Results", annotations=_READ_ONLY)
@@ -136,7 +207,8 @@ async def get_build_test_results(
     """Parse JUnit XML test results from a build's log directory.
 
     Discovers test result files via zuul-manifest.json. Works with
-    tempest, tobiko, and any JUnit XML output.
+    tempest, tobiko, and any JUnit XML output. Reads up to 10 files of 5 MiB each.
+    Partial totals exclude omitted reports. Shows up to 50 failures per file.
 
     Args:
         uuid: Build UUID
@@ -150,99 +222,19 @@ async def get_build_test_results(
     if not log_url:
         return _no_log_url_error(build, uuid)
 
-    a = app(ctx)
-    base = log_url.rstrip("/")
-
-    # Step 1: Discover test XML files via zuul-manifest.json
-    manifest_resp = await fetch_log_url(a, f"{base}/zuul-manifest.json")
-    xml_paths: list[str] = []
-    if manifest_resp.status_code == 200:
-        try:
-            manifest = manifest_resp.json()
-            xml_paths = _find_test_xmls(manifest.get("tree", []))
-        except Exception:
-            pass
-
-    # Step 2: Fallback — probe common paths in parallel if no manifest
-    if not xml_paths:
-        common_paths = [
-            "controller/ci-framework-data/tests/test_operator/tempest-tests-tempest/tempest_results.xml",
-            "controller/ci-framework-data/tests/test_operator/tobiko-tests-tobiko/tobiko_results.xml",
-        ]
-        probes = await asyncio.gather(
-            *[fetch_log_url(a, f"{base}/{path}") for path in common_paths],
-            return_exceptions=True,
-        )
-        for path, resp in zip(common_paths, probes, strict=True):
-            if not isinstance(resp, BaseException) and resp.status_code == 200:
-                xml_paths.append(path)
-
-    if not xml_paths:
+    result = await _load_test_results(app(ctx), log_url.rstrip("/"), fallback=True)
+    if result["status"] == "no_tests":
         return error(
             "No test results found. Use browse_build_logs to check "
             "if tests ran and where results are stored."
         )
+    if "test_suites" not in result:
+        result["error"] = "Found XML files but none contained valid JUnit test results."
+        return json.dumps(result)
 
-    # Step 3: Fetch and parse XML files in parallel
-    sem = asyncio.Semaphore(5)
-
-    async def _fetch_xml(path: str) -> tuple[str, httpx.Response | None]:
-        async with sem:
-            try:
-                return path, await fetch_log_url(a, f"{base}/{path}")
-            except Exception:
-                return path, None
-
-    xml_results: list[tuple[str, httpx.Response | None]] = await asyncio.gather(
-        *[_fetch_xml(p) for p in xml_paths[:10]]
-    )
-    test_suites = []
-    for xml_path, xml_resp in xml_results:
-        if xml_resp is None or xml_resp.status_code != 200:
-            continue
-        content = xml_resp.content[:_MAX_XML_BYTES].decode("utf-8", errors="replace")
-        parsed = _parse_junit_xml(content, xml_path)
-        if parsed:
-            test_suites.append(parsed)
-
-    if not test_suites:
-        return error("Found XML files but none contained valid JUnit test results.")
-
-    # Step 4: Compute totals from ALL suites (before filtering)
-    totals = {"tests": 0, "passed": 0, "skipped": 0, "failed": 0, "errored": 0}
-    for suite in test_suites:
-        totals["tests"] += suite.get("tests", 0)
-        totals["passed"] += suite.get("passed", 0)
-        totals["skipped"] += suite.get("skipped", 0)
-        totals["failed"] += suite.get("failed", 0)
-        totals["errored"] += suite.get("errored", 0)
-
-    # Step 5: Filter to failure suites only (when requested)
-    total_suite_count = len(test_suites)
+    result.update(job=build.get("job_name", ""), result=build.get("result", ""))
     if failures_only:
-        failed_suites = [
-            s for s in test_suites if s.get("failed", 0) > 0 or s.get("errored", 0) > 0
-        ]
-        if not failed_suites:
-            return json.dumps(
-                clean(
-                    {
-                        "job": build.get("job_name", "") or None,
-                        "result": build.get("result", "") or None,
-                        "status": "all_passed",
-                        "suite_count": total_suite_count,
-                        "totals": totals,
-                    }
-                )
-            )
-        test_suites = failed_suites
-
-    return json.dumps(
-        {
-            "job": build.get("job_name", ""),
-            "result": build.get("result", ""),
-            "test_suites": test_suites,
-            "suite_count": total_suite_count,
-            "totals": totals,
-        }
-    )
+        result["test_suites"] = [s for s in result["test_suites"] if s["failed"] or s["errored"]]
+    if result["test_suites"] and result["status"] != "partial":
+        del result["status"]
+    return json.dumps(clean(result))

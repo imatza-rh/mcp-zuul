@@ -1,168 +1,84 @@
-"""Tests for get_build_log improvements: log_name, start_line/end_line, grep auto-fix."""
+"""Exercise get_build_log against a local log without reproducing its algorithms."""
 
-import re
+import json
 
-# ---------------------------------------------------------------------------
-# Test grep \| auto-fix (unit — no network needed)
-# ---------------------------------------------------------------------------
+import pytest
 
-
-def _auto_fix_grep(grep: str) -> str:
-    """Reproduce the auto-fix logic from get_build_log."""
-    if r"\|" in grep and "|" not in grep.replace(r"\|", ""):
-        grep = grep.replace(r"\|", "|")
-    return grep
+from mcp_zuul.tools import get_build_log
 
 
-class TestGrepAutoFix:
-    r"""Verify shell-grep \| patterns are auto-converted to Python regex |."""
+@pytest.fixture
+def read_log(monkeypatch, mock_ctx):
+    async def read(text: str, **options):
+        async def fetch(app, url, log_name, log_url):
+            return text.encode(), False
 
-    def test_backslash_pipe_converted(self):
-        assert _auto_fix_grep(r"foo\|bar\|baz") == "foo|bar|baz"
-
-    def test_single_backslash_pipe(self):
-        assert _auto_fix_grep(r"error\|failed") == "error|failed"
-
-    def test_native_pipe_unchanged(self):
-        """Already valid Python regex — don't touch."""
-        assert _auto_fix_grep("error|failed") == "error|failed"
-
-    def test_mixed_pipe_unchanged(self):
-        r"""If both \| and | are present, don't auto-fix (ambiguous)."""
-        assert _auto_fix_grep(r"foo\|bar|baz") == r"foo\|bar|baz"
-
-    def test_no_pipe_unchanged(self):
-        assert _auto_fix_grep("simple_pattern") == "simple_pattern"
-
-    def test_empty_string(self):
-        assert _auto_fix_grep("") == ""
-
-    def test_real_world_pattern(self):
-        """The exact pattern that failed in the live run."""
-        result = _auto_fix_grep(r"certmanager\|cert-manager\|Error 1")
-        assert result == "certmanager|cert-manager|Error 1"
-        # Verify it compiles and matches
-        pat = re.compile(result, re.IGNORECASE)
-        assert pat.search("make certmanager failed")
-        assert pat.search("cert-manager pod stuck")
-        assert pat.search("make: *** Error 1")
-        assert not pat.search("everything is fine")
-
-
-# ---------------------------------------------------------------------------
-# Test start_line / end_line range extraction (unit — mock log lines)
-# ---------------------------------------------------------------------------
-
-_SAMPLE_LOG = [f"line {i}: content for line {i}" for i in range(1, 101)]
-
-
-def _extract_range(
-    all_lines: list[str], start_line: int, end_line: int, max_lines: int = 200
-) -> dict:
-    """Reproduce the range extraction logic from get_build_log."""
-    total = len(all_lines)
-    s = start_line - 1  # 1-based to 0-based
-    e = (end_line if end_line > 0 else start_line + max_lines) - 1
-    e = min(e, total - 1)
-    chunk = all_lines[s : e + 1]
-    return {
-        "total_lines": total,
-        "start_line": start_line,
-        "end_line": e + 1,
-        "count": len(chunk),
-        "lines": [{"n": s + i + 1, "text": line[:500]} for i, line in enumerate(chunk)],
-    }
-
-
-class TestStartEndLine:
-    """Verify precise line range extraction."""
-
-    def test_basic_range(self):
-        result = _extract_range(_SAMPLE_LOG, 10, 15)
-        assert result["count"] == 6  # lines 10-15 inclusive
-        assert result["start_line"] == 10
-        assert result["end_line"] == 15
-        assert result["lines"][0]["n"] == 10
-        assert result["lines"][-1]["n"] == 15
-
-    def test_single_line(self):
-        result = _extract_range(_SAMPLE_LOG, 50, 50)
-        assert result["count"] == 1
-        assert result["lines"][0]["n"] == 50
-        assert "line 50" in result["lines"][0]["text"]
-
-    def test_end_beyond_file(self):
-        result = _extract_range(_SAMPLE_LOG, 95, 200)
-        assert result["count"] == 6  # lines 95-100
-        assert result["end_line"] == 100
-
-    def test_start_at_1(self):
-        result = _extract_range(_SAMPLE_LOG, 1, 3)
-        assert result["count"] == 3
-        assert result["lines"][0]["n"] == 1
-
-    def test_end_defaults_to_max_lines(self):
-        """When end_line=0, should default to start_line + MAX_LOG_LINES."""
-        result = _extract_range(_SAMPLE_LOG, 10, 0, max_lines=20)
-        # start=10 (1-based) -> index 9 (0-based)
-        # end = (10 + 20) - 1 = 29 (0-based index)
-        # slice [9:30] = 21 lines (indices 9-29 inclusive)
-        assert result["count"] == 21
-        assert result["lines"][0]["n"] == 10
-
-    def test_start_beyond_total_returns_empty(self):
-        """When start_line exceeds total, production code returns an error."""
-        # The production code returns _error() before reaching _extract_range,
-        # so this just documents the expected behavior
-        result = _extract_range(_SAMPLE_LOG, 200, 210)
-        assert result["count"] == 0
-
-    def test_line_numbers_are_1_based(self):
-        result = _extract_range(_SAMPLE_LOG, 1, 5)
-        for i, line in enumerate(result["lines"]):
-            assert line["n"] == i + 1
-
-
-# ---------------------------------------------------------------------------
-# Test log_name path sanitization (unit)
-# ---------------------------------------------------------------------------
-
-
-class TestLogNameSanitization:
-    """Verify log_name rejects path traversal."""
-
-    def test_normal_path(self):
-        log_name = "controller/ci-framework-data/logs/ci_script_008_run.log"
-        assert ".." not in log_name.split("/")
-
-    def test_traversal_rejected(self):
-        log_name = "../../etc/passwd"
-        assert ".." in log_name.split("/")
-
-    def test_default_value(self):
-        """Default should be job-output.txt."""
-        assert "job-output.txt" == "job-output.txt"  # trivial but documents the contract
-
-    def test_url_construction(self):
-        """Verify log_name is appended correctly to log_url."""
-        log_url = "https://example.com/logs/build123/"
-        log_name = "controller/ci-framework-data/logs/ci_script_008_run.log"
-        result = log_url.rstrip("/") + "/" + log_name.lstrip("/")
-        assert (
-            result
-            == "https://example.com/logs/build123/controller/ci-framework-data/logs/ci_script_008_run.log"
+        monkeypatch.setattr("mcp_zuul.tools._logs._stream_log_with_fallback", fetch)
+        return json.loads(
+            await get_build_log(mock_ctx, direct_log_url="https://example.com/logs/", **options)
         )
 
-    def test_leading_slash_stripped(self):
-        log_url = "https://example.com/logs/build123/"
-        log_name = "/controller/logs/test.log"
-        result = log_url.rstrip("/") + "/" + log_name.lstrip("/")
-        assert result == "https://example.com/logs/build123/controller/logs/test.log"
+    return read
 
 
-# ---------------------------------------------------------------------------
-# Test _strip_ansi helper
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (r"foo\|bar\|baz", "foo|bar|baz"),
+        (r"error\|failed", "error|failed"),
+        ("error|failed", "error|failed"),
+        (r"foo\|bar|baz", r"foo\|bar|baz"),
+        ("simple_pattern", "simple_pattern"),
+    ],
+)
+async def test_shell_alternation(read_log, query, expected):
+    result = await read_log("example", grep=query)
+    assert result["grep"] == expected
+    assert ("grep_note" in result) == (query != expected)
+
+
+async def test_empty_grep_uses_summary(read_log):
+    result = await read_log("example", grep="")
+    assert result["tail"] == ["example"]
+    assert "grep" not in result
+
+
+async def test_alternatives_match_real_log_lines(read_log):
+    text = "make certmanager failed\ncert-manager pod stuck\nmake: *** Error 1\neverything is fine"
+    result = await read_log(text, grep=r"certmanager\|cert-manager\|Error 1")
+    assert [row["n"] for row in result["lines"]] == [1, 2, 3]
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "last"),
+    [(10, 15, 15), (50, 50, 50), (295, 400, 300), (1, 10, 10), (10, 0, 209), (20, 300, 219)],
+)
+async def test_one_based_inclusive_range(read_log, start, end, last):
+    text = "\n".join(f"line {n}" for n in range(1, 301))
+    result = await read_log(text, start_line=start, end_line=end)
+    assert result["start_line"] == start
+    assert result["end_line"] == last
+    assert result["count"] == last - start + 1
+    assert result["lines"] == [{"n": n, "text": f"line {n}"} for n in range(start, last + 1)]
+
+
+async def test_start_beyond_total_returns_error(read_log):
+    assert "exceeds total" in (await read_log("only line", start_line=2))["error"]
+
+
+@pytest.mark.parametrize("name", ["controller/logs/test.log", "/controller/logs/test.log"])
+async def test_log_path(read_log, name):
+    result = await read_log("ok", log_name=name)
+    assert result["log_url"] == "https://example.com/logs/controller/logs/test.log"
+
+
+async def test_default_log_name(read_log):
+    assert (await read_log("ok"))["log_url"] == "https://example.com/logs/job-output.txt"
+
+
+@pytest.mark.parametrize("name", ["../sample.log", "%2e%2e/sample.log"])
+async def test_parent_component_rejected(read_log, name):
+    assert "Invalid log_name" in (await read_log("ok", log_name=name))["error"]
 
 
 class TestStripAnsi:
@@ -202,3 +118,13 @@ class TestClean:
 
         result = clean({"a": 0, "b": False, "c": None})
         assert result == {"a": 0, "b": False}
+
+
+async def test_late_hits_with_touching_context_windows(read_log):
+    text = "ok\r\n" * 250 + "first\rERROR\nnext\rprior\nerror\nlast"
+    result = await read_log(text, grep="error", context=1)
+    assert result["total_lines"] == 256
+    assert result["matched"] == 2
+    (block,) = result["blocks"]
+    assert [row["n"] for row in block] == list(range(251, 257))
+    assert [row["n"] for row in block if row["match"]] == [252, 255]

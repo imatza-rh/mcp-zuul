@@ -73,9 +73,9 @@ See [Setup](#setup) for full configuration options including Kerberos and multi-
 
 **Read any log file** — `get_build_log` isn't limited to `job-output.txt`. Pass `log_name` to read any file in the build's log directory (ci_script logs, ansible.log, deployment logs) with full grep, tail, and line-range support.
 
-**Precise log navigation** — Jump to exact line ranges with `start_line`/`end_line`. After finding an error at line 6148, read lines 6130-6160 instead of scrolling through 200-line chunks.
+**Precise log navigation** — Every page now returns at most 200 lines, even when `start_line` and `end_line` specify a wider range. For another page, start at the returned `end_line + 1`. Summary tails and `tail_build_log` return at most 500 lines. A `truncated` flag indicates an incomplete download.
 
-**Smart grep** — Regex search with context lines. Auto-converts common shell-grep `\|` syntax to Python regex `|` so patterns like `error\|failed\|timeout` just work.
+**Smart grep** — Search the first 1,000 characters of each line with a case-insensitive [Rust regex](https://docs.rs/regex/latest/regex/#syntax) up to 512 characters long. Use `error|failed|timeout` for alternatives. Shell-style `\|` also works. Lookaround and backreferences are unsupported.
 
 **Live pipeline awareness** — `get_change_status` returns live job progress with elapsed times, estimated completion, and pre-failure detection (`pre_fail` field). When the change isn't in pipeline, automatically fetches the latest completed buildset.
 
@@ -91,7 +91,7 @@ See [Setup](#setup) for full configuration options including Kerberos and multi-
 
 **Streamable HTTP transport** — Run as a persistent HTTP server with `MCP_TRANSPORT=streamable-http` for remote/shared deployment. Supports stdio (default), SSE, and streamable-http.
 
-**Write operations** — Enqueue/dequeue/promote changes and re-enqueue buildsets. Pipeline-affecting tools are disabled by default (`ZUUL_READ_ONLY=true`) and removed from the server entirely so LLMs don't even see them. Autohold management (create/delete) is always available since it doesn't affect running pipelines.
+**Write operations** — Read-only mode is the default. It hides pipeline write tools. Autohold tools stay visible, but the server rejects creation and deletion before sending a request to Zuul. Set `ZUUL_READ_ONLY=false` to enable writes.
 
 **LogJuicer integration** — `get_build_anomalies` uses ML-based log analysis to find unusual lines by comparing failed logs against successful baselines. Optional — requires `LOGJUICER_URL`.
 
@@ -113,6 +113,15 @@ See [Setup](#setup) for full configuration options including Kerberos and multi-
 | `tail_build_log` | **Fastest failure check.** Last N lines of a log (default 50, max 500). More token-efficient than `get_build_log` summary mode. Accepts `url` or `uuid`. |
 | `browse_build_logs` | List log directory contents or fetch specific files (inventory, artifacts, must-gather). Max 512KB per file. Accepts `url` or `uuid`. |
 | `stream_build_console` | **Live console from RUNNING builds.** Connects to Zuul WebSocket, returns last N lines (tail). For completed builds, use `tail_build_log`. Optional — requires `pip install mcp-zuul[console]`. |
+
+#### Reading partial results
+
+| Output | Limit and behavior |
+|---|---|
+| Archived logs | `truncated` (or `log_truncated` in diagnosis) means the download stopped early. A tail or match count then covers only the downloaded portion. |
+| Directory listings | `browse_build_logs` returns up to 500 entries and sets `truncated` if it omits entries. |
+| Live console | Each line is capped at 4,096 characters across WebSocket messages. `truncated_lines` counts clipped lines across the stream, including lines outside the returned tail. |
+| Ansible commands | Long commands become text previews of up to 4,000 characters, or 500 for nested failures. Short structured values keep their original type. |
 
 ### Buildsets
 
@@ -165,7 +174,7 @@ See [Setup](#setup) for full configuration options including Kerberos and multi-
 
 ### Write Operations
 
-Pipeline-affecting operations — disabled by default (`ZUUL_READ_ONLY=true`). Set `ZUUL_READ_ONLY=false` to enable. Requires auth token or Kerberos. Autohold management (create/delete) is always available since it doesn't affect running pipelines.
+Writes require `ZUUL_READ_ONLY=false` and an auth token or Kerberos. In read-only mode, the server hides the four pipeline write tools. Autohold tools remain visible, but the server rejects calls to create or delete holds.
 
 | Tool | What it does |
 |------|-------------|
@@ -173,15 +182,18 @@ Pipeline-affecting operations — disabled by default (`ZUUL_READ_ONLY=true`). S
 | `promote` | Promote changes to the top of a pipeline queue. Use for urgent fixes when gate has a long queue. |
 | `reenqueue_buildset` | Re-enqueue a buildset — reads project/pipeline/ref from a previous buildset and enqueues it again. |
 | `dequeue` | Remove a change or ref from a pipeline. **Destructive.** |
-| `autohold_create` | Create an autohold request — hold nodes after failure for debugging. Not gated by `ZUUL_READ_ONLY`. |
-| `autohold_delete` | Delete an autohold request. Not gated by `ZUUL_READ_ONLY`. |
+| `autohold_create` | Create an autohold request — hold nodes after failure for debugging. |
+| `autohold_delete` | Delete an autohold request. |
 
 ### Test Results & Log Analysis
 
 | Tool | What it does |
 |------|-------------|
-| `get_build_test_results` | **Parse JUnit XML test results.** Discovers test files via `zuul-manifest.json`, returns structured pass/fail/skip counts with failure details. Works with tempest, tobiko, and any JUnit XML output. |
+| `get_build_test_results` | Discover JUnit XML reports and return test totals and failure details. |
+| `diagnose_and_test` | Combine build diagnosis and manifest-based JUnit results in one call. |
 | `get_build_anomalies` | ML-based log anomaly detection via [LogJuicer](https://github.com/logjuicer/logjuicer). Compares failed logs against successful baselines. Requires `LOGJUICER_URL`. |
+
+The two JUnit tools each read up to 10 files of 5 MiB each. When `status="partial"`, totals cover only successfully parsed reports. Each file includes up to 50 failure details. `truncated_failures` counts omitted details, which still contribute to totals.
 
 ## Prompts
 
@@ -252,7 +264,7 @@ claude mcp add zuul \
 | `MCP_PORT` | No | `8000` | HTTP server port (non-stdio transports) |
 | `ZUUL_ENABLED_TOOLS` | No | — | Comma-separated list of tools to enable (disables all others) |
 | `ZUUL_DISABLED_TOOLS` | No | — | Comma-separated list of tools to disable (mutually exclusive with above) |
-| `ZUUL_READ_ONLY` | No | `true` | Set to `false` to enable pipeline-affecting write operations (enqueue, promote, dequeue, reenqueue_buildset). Autohold management (create/delete) is always available. |
+| `ZUUL_READ_ONLY` | No | `true` | Set to `false` to enable pipeline writes and autohold creation or deletion. |
 | `LOGJUICER_URL` | No | — | LogJuicer base URL for ML-based log anomaly detection |
 
 ### Token authentication

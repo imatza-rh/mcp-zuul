@@ -7,7 +7,7 @@ Auto-generated from the registered MCP tools. Do not edit by hand.
 | `autohold_create` | write | Create an autohold request — hold nodes after a job failure for debugging. |
 | `autohold_delete` | write | Delete an autohold request. |
 | `batch_diagnose` | read | Classify multiple failed builds in one call — returns a triage table. |
-| `browse_build_logs` | read | Browse or fetch files from a build's log directory. |
+| `browse_build_logs` | read | List up to 500 entries or fetch a file (max 512 KiB). |
 | `check_health` | read | Test Zuul API connectivity and auth status. |
 | `dequeue` | write | Remove a change or ref from a pipeline. |
 | `diagnose_and_test` | read | One-call diagnosis + test results — combines diagnose_build and get_build_test_results. |
@@ -19,7 +19,7 @@ Auto-generated from the registered MCP tools. Do not edit by hand.
 | `get_build` | read | Get build details — log URL, nodeset, artifacts, timing, error detail. |
 | `get_build_anomalies` | read | Detect anomalous log lines using LogJuicer ML-based analysis. |
 | `get_build_failures` | read | Analyze a failed build — which task failed, on which host, with error message. |
-| `get_build_log` | read | Read, search, and navigate build log files with grep, line ranges, and error summary. |
+| `get_build_log` | read | Read or search a build log. Line ranges take priority over grep, then mode. |
 | `get_build_test_results` | read | Parse JUnit XML test results from a build's log directory. |
 | `get_build_times` | read | Build duration trends — compute avg/min/max to detect performance regressions. |
 | `get_buildset` | read | Get buildset details — result, pipeline, project, change. |
@@ -50,8 +50,8 @@ Auto-generated from the registered MCP tools. Do not edit by hand.
 | `list_tenants` | read | List all Zuul tenants with project and queue counts. |
 | `promote` | write | Promote changes to the top of a pipeline queue. |
 | `reenqueue_buildset` | write | Re-enqueue a buildset — re-triggers a previous buildset's pipeline run. |
-| `stream_build_console` | read | Read live console output from a RUNNING build via WebSocket. |
-| `tail_build_log` | read | Get the last N lines of a build log — fastest way to see why a build failed. |
+| `stream_build_console` | read | Stream a running build via WebSocket. Use tail_build_log for completed builds. |
+| `tail_build_log` | read | Return the end of a build log, optionally skipping post-run output. |
 
 ---
 

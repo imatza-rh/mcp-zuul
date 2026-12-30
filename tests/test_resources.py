@@ -3,6 +3,7 @@
 import json
 
 import httpx
+import pytest
 import respx
 
 from mcp_zuul.resources import build_resource, job_resource, project_resource
@@ -99,3 +100,16 @@ class TestProjectResource:
         )
         assert result["project"] == "org/repo"
         assert result["pipelines"]["check"] == ["lint", "test"]
+
+
+@pytest.mark.parametrize(
+    ("resource", "args"),
+    [
+        (build_resource, ("tenant", "uuid")),
+        (job_resource, ("tenant", "job")),
+        (project_resource, ("tenant", "org", "repo")),
+    ],
+)
+async def test_resources_require_request_context(resource, args):
+    with pytest.raises(ValueError, match="MCP request context"):
+        await resource(*args)

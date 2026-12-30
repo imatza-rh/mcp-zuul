@@ -2051,6 +2051,7 @@ class TestBriefModeErrorSnippet:
         result = json.loads(await diagnose_build(mock_ctx, "build-uuid-1", brief=True))
         assert "error_snippet" in result
         assert "connection refused" in result["error_snippet"]
+        assert "log_truncated" not in result
 
     @respx.mock
     async def test_no_error_snippet_when_tasks_present(self, mock_ctx):
@@ -2233,3 +2234,50 @@ class TestInvestigateChange:
         result = json.loads(await investigate_change(mock_ctx, change="123"))
         assert "latest_failure_diagnosis" in result
         assert "error" in result["latest_failure_diagnosis"]
+
+
+@respx.mock
+async def test_combined_diagnosis_does_not_claim_partial_tests_passed(mock_ctx):
+    build = make_build(uuid="dt-uuid", result="FAILURE")
+    url = build["log_url"]
+    respx.get("https://zuul.example.com/api/tenant/test-tenant/build/dt-uuid").mock(
+        return_value=httpx.Response(200, json=build)
+    )
+    respx.get(url + "job-output.json.gz").mock(
+        return_value=httpx.Response(200, json=make_job_output_json(failed=True))
+    )
+    respx.get(url + "job-output.txt").mock(return_value=httpx.Response(200, text="fatal: test\n"))
+    manifest = {"tree": [{"name": f"test-{name}.xml"} for name in ("ok", "missing", "invalid")]}
+    respx.get(url + "zuul-manifest.json").mock(return_value=httpx.Response(200, json=manifest))
+    respx.get(url + "test-ok.xml").mock(
+        return_value=httpx.Response(200, text='<testsuite><testcase name="works"/></testsuite>')
+    )
+    respx.get(url + "test-missing.xml").mock(return_value=httpx.Response(404))
+    respx.get(url + "test-invalid.xml").mock(side_effect=httpx.InvalidURL("invalid URL"))
+    result = json.loads(await diagnose_and_test(mock_ctx, uuid="dt-uuid"))
+    assert result["test_results"]["status"] == "partial"
+    assert result["test_results"]["totals"]["passed"] == 1
+    assert "classification" in result["diagnosis"]
+
+
+@respx.mock
+async def test_truncated_text_visible_in_fallback_brief_and_combined_diagnosis(
+    mock_ctx, monkeypatch
+):
+    async def partial_text(*args):
+        return b"fatal: incomplete log\n", True
+
+    monkeypatch.setattr("mcp_zuul.tools._builds.stream_log", partial_text)
+    build = make_build(uuid="incomplete", result="FAILURE")
+    respx.get("https://zuul.example.com/api/tenant/test-tenant/build/incomplete").mock(
+        return_value=httpx.Response(200, json=build)
+    )
+    for path in ("job-output.json.gz", "job-output.json", "zuul-manifest.json"):
+        respx.get(build["log_url"] + path).mock(return_value=httpx.Response(404))
+    fallback = json.loads(await get_build_failures(mock_ctx, uuid="incomplete"))
+    brief = json.loads(await diagnose_build(mock_ctx, uuid="incomplete", brief=True))
+    combined = json.loads(await diagnose_and_test(mock_ctx, uuid="incomplete"))
+    assert fallback["log_truncated"] is True
+    assert "incomplete log" in brief["error_snippet"]
+    assert brief["log_truncated"] is True
+    assert combined["diagnosis"]["log_truncated"] is True

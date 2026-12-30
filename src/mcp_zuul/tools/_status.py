@@ -325,7 +325,7 @@ async def get_change_status(
                             if isinstance(freeze, list) and freeze:
                                 result["chain_summary"]["expected_total"] = len(freeze)
                         except Exception:
-                            pass  # Best-effort — freeze-jobs can fail on stale pipelines
+                            log.debug("Frozen job count unavailable for the pipeline")
                     if formatted_bs.get("result") == "IN_PROGRESS":
                         # SQL API updates only after post-run completes.
                         # IN_PROGRESS builds may have already failed (run

@@ -35,6 +35,13 @@ class AppContext:
     grep_executor: concurrent.futures.ThreadPoolExecutor | None = field(default=None, repr=False)
 
 
+def require_context(ctx: Context | None) -> Context:
+    """Validate the context injected by MCP before resolving a prompt or resource."""
+    if ctx is None:
+        raise ValueError("MCP request context is required")
+    return ctx
+
+
 def app(ctx: Context) -> AppContext:
     """Extract AppContext from the MCP request context."""
     return cast("AppContext", ctx.request_context.lifespan_context)
@@ -264,26 +271,28 @@ async def fetch_log_url(
     """Fetch a log URL with streaming size limit and Kerberos re-auth.
 
     Downloads up to max_bytes (default 20 MB) via streaming to prevent
-    unbounded memory consumption from large log files.
+    unbounded memory consumption from large log files. A byte or time limit
+    sets response.extensions["truncated"] even if the prefix looks complete.
     """
     try:
-        resp, _ = await _stream_response(a, url, max_bytes=max_bytes)
-        return resp
+        resp, truncated = await _stream_response(a, url, max_bytes=max_bytes)
     except httpx.DecodingError:
         # Corrupted gzip — retry without compression so the server
         # sends raw bytes instead of a broken Content-Encoding: gzip.
         log.info("DecodingError fetching %s, retrying without compression", url)
         try:
-            resp, _ = await _stream_response(
+            resp, truncated = await _stream_response(
                 a, url, max_bytes=max_bytes, headers={"Accept-Encoding": "identity"}
             )
-            return resp
         except httpx.DecodingError:
             # Server ignored Accept-Encoding: identity and sent corrupt
             # Content-Encoding: gzip again.  Re-raise so callers can
             # fall back to text-based diagnosis.
             log.warning("DecodingError persists after identity retry for %s", url)
             raise
+    if truncated:
+        resp.extensions["truncated"] = True
+    return resp
 
 
 async def stream_log(a: AppContext, url: str) -> tuple[bytes, bool]:
