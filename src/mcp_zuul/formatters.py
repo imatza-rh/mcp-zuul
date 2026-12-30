@@ -86,8 +86,10 @@ def fmt_build(b: dict, brief: bool = True) -> dict:
     return clean(out)
 
 
-def fmt_buildset(bs: dict, brief: bool = True) -> dict:
-    """Format a buildset response into a compact representation."""
+def fmt_buildset(
+    bs: dict, brief: bool = True, *, formatted_builds: list[dict] | None = None
+) -> dict:
+    """Format a buildset, optionally using caller-formatted builds in either view."""
     out: dict = {
         "uuid": bs.get("uuid", "unknown"),
         "result": bs.get("result") or "IN_PROGRESS",
@@ -105,10 +107,12 @@ def fmt_buildset(bs: dict, brief: bool = True) -> dict:
         out["last_build_end"] = bs.get("last_build_end_time")
         if ref_dict:
             out["ref_url"] = ref_dict.get("ref_url")
-        if "builds" in bs:
-            out["builds"] = [fmt_build(b, brief=brief) for b in bs["builds"]]
-        if "events" in bs:
-            out["events"] = bs["events"]
+    if formatted_builds is not None:
+        out["builds"] = formatted_builds
+    elif not brief and "builds" in bs:
+        out["builds"] = [fmt_build(b, brief=False) for b in bs["builds"]]
+    if not brief and "events" in bs:
+        out["events"] = bs["events"]
     return clean(out)
 
 

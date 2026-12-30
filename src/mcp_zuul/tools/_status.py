@@ -237,8 +237,8 @@ async def get_change_status(
             KeyError,
             TypeError,
             AttributeError,
-        ):
-            pass
+        ) as exc:
+            log.debug("Full pipeline status unavailable, trying buildsets (%s)", type(exc).__name__)
     if not data:
         # Not in pipeline — fetch the latest completed buildset to save
         # the caller a list_buildsets + get_buildset round-trip.
@@ -265,47 +265,23 @@ async def get_change_status(
                     bs_detail = await api(
                         ctx, f"/tenant/{safepath(t)}/buildset/{safepath(bs_uuid)}"
                     )
-                    if brief:
-                        # Brief: compact buildset + abbreviated builds
-                        formatted_bs = fmt_buildset(bs_detail, brief=True)
-                        builds_brief = []
-                        for b in bs_detail.get("builds", []):
-                            out = fmt_build(b, brief=True)
-                            if not b.get("result") and b.get("start_time"):
-                                elapsed = _elapsed_from_start(b["start_time"])
-                                if elapsed is not None:
-                                    out["elapsed"] = _format_duration(elapsed)
-                            builds_brief.append(out)
-                        if builds_brief:
-                            formatted_bs["builds"] = builds_brief
-                    else:
-                        # Non-brief buildset wrapper (includes timing, events)
-                        # but brief builds (omits log_url, nodeset, artifacts)
-                        # with elapsed added for IN_PROGRESS builds.
-                        formatted_bs = fmt_buildset(bs_detail, brief=False)
-                        builds_compact = []
-                        for b in bs_detail.get("builds", []):
-                            out = fmt_build(b, brief=True)
-                            if not b.get("result") and b.get("start_time"):
-                                elapsed = _elapsed_from_start(b["start_time"])
-                                if elapsed is not None:
-                                    out["elapsed"] = _format_duration(elapsed)
-                            builds_compact.append(out)
-                        if builds_compact:
-                            formatted_bs["builds"] = builds_compact
-                    # Enrich builds with report_url (Zuul web UI link).
-                    # The SQL builds API doesn't include report_url — it's
-                    # a pipeline-only field.  Construct it so not_in_pipeline
-                    # responses match the in-pipeline experience.
+                    # Both views use compact builds with elapsed time and report URLs.
                     base = app(ctx).config.base_url
-                    for build in formatted_bs.get("builds", []):
+                    builds = []
+                    for raw_build in bs_detail.get("builds", []):
+                        build = fmt_build(raw_build, brief=True)
+                        if not raw_build.get("result") and raw_build.get("start_time"):
+                            elapsed = _elapsed_from_start(raw_build["start_time"])
+                            if elapsed is not None:
+                                build["elapsed"] = _format_duration(elapsed)
+                        # SQL builds lack the report URL supplied by the live pipeline.
                         build_uuid = build.get("uuid")
                         if build_uuid:
                             build["report_url"] = f"{base}/t/{safepath(t)}/build/{build_uuid}"
+                        builds.append(build)
+                    formatted_bs = fmt_buildset(bs_detail, brief=brief, formatted_builds=builds)
                     result["latest_buildset"] = formatted_bs
-                    result["chain_summary"] = _buildset_chain_summary(
-                        formatted_bs.get("builds", [])
-                    )
+                    result["chain_summary"] = _buildset_chain_summary(builds)
                     # Best-effort: enrich chain_summary with expected_total
                     # from the frozen job graph so consumers know the full
                     # pipeline size (SQL API only has dispatched builds).

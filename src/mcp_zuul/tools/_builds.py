@@ -23,6 +23,7 @@ from ..helpers import (
 from ..helpers import tenant as _tenant
 from ..parsers import _BROAD_ERROR_PATTERN, grep_log_context
 from ..server import mcp
+from ._cleanup import cancel_and_drain
 from ._common import (
     _READ_ONLY,
     TimeFilters,
@@ -802,8 +803,10 @@ async def list_buildsets(
     limit = max(1, min(limit, 100))
     skip = max(0, skip)
     tf = TimeFilters(completed_after, completed_before, started_after, started_before)
-    fetch_limit = tf.fetch_limit(limit)
-
+    # Detail pages return at most ten rows. Keep the larger search
+    # window for client-side time filtering and pagination.
+    page_limit = min(limit, 10) if include_builds else limit
+    fetch_limit = tf.fetch_limit(limit) if tf.active else page_limit
     api_skip = 0 if tf.active else skip
     params: dict[str, Any] = {"limit": fetch_limit + 1, "skip": api_skip}
     for key, val in [
@@ -826,32 +829,29 @@ async def list_buildsets(
     if tf.active and skip:
         data = data[skip:]
 
-    has_more = len(data) > limit or (tf.active and api_returned_full)
-    trimmed = data[:limit]
+    has_more = len(data) > page_limit or (tf.active and api_returned_full)
+    trimmed = data[:page_limit]
 
-    if include_builds:
-        cap = min(limit, 10)  # cap detail fetches to prevent huge responses
-        if len(trimmed) > cap:
-            has_more = True  # more data available than returned
-        trimmed = trimmed[:cap]
     if include_builds and trimmed:
-        sem = asyncio.Semaphore(10)
 
         async def _fetch_bs(bs_uuid: str) -> Any:
-            async with sem:
-                return await api(ctx, f"/tenant/{safepath(t)}/buildset/{safepath(bs_uuid)}")
+            return await api(ctx, f"/tenant/{safepath(t)}/buildset/{safepath(bs_uuid)}")
 
-        details = await asyncio.gather(
-            *[_fetch_bs(bs["uuid"]) for bs in trimmed if bs.get("uuid")],
-            return_exceptions=True,
-        )
-        buildsets = []
-        fetch_errors = 0
-        for d in details:
-            if isinstance(d, Exception):
-                fetch_errors += 1
-                continue
-            buildsets.append(fmt_buildset(d, brief=False))  # type: ignore[arg-type]
+        # page_limit bounds the fan-out to ten. Keep independently cancelled
+        # children as partial results, but propagate cancellation of the caller.
+        requests = [
+            asyncio.create_task(_fetch_bs(bs["uuid"]))
+            for bs in trimmed
+            if isinstance(bs, dict) and bs.get("uuid")
+        ]
+        try:
+            details = await asyncio.shield(asyncio.gather(*requests, return_exceptions=True))
+        except asyncio.CancelledError as cause:
+            await cancel_and_drain(requests, cause)
+            raise
+        buildsets = [fmt_buildset(d, brief=False) for d in details if isinstance(d, dict)]
+        # Count every omitted row, including those without a UUID to fetch.
+        fetch_errors = len(trimmed) - len(buildsets)
     else:
         buildsets = [fmt_buildset(bs) for bs in trimmed]
         fetch_errors = 0
@@ -928,37 +928,53 @@ async def investigate_change(
             return [a for a in data if job in (a.get("job") or "")]
         return data
 
-    results = await asyncio.gather(_fetch_builds(), _fetch_autoholds(), return_exceptions=True)
-    builds_raw: list = results[0] if not isinstance(results[0], BaseException) else []
-    autoholds_raw: list = results[1] if not isinstance(results[1], BaseException) else []
+    # Start both requests in order, but wait only for builds before diagnosis.
+    # Separate gathers preserve a failed or cancelled source as partial data
+    # while still propagating cancellation of the caller.
     fetch_errors: list[str] = []
-    if isinstance(results[0], BaseException):
-        fetch_errors.append(f"builds: {type(results[0]).__name__}")
-    if isinstance(results[1], BaseException):
-        fetch_errors.append(f"autoholds: {type(results[1]).__name__}")
+    builds_request = asyncio.create_task(_fetch_builds())
+    autoholds_request = asyncio.create_task(_fetch_autoholds())
+    requests: list[asyncio.Task[Any]] = [builds_request, autoholds_request]
+    try:
+        (builds_raw,) = await asyncio.shield(asyncio.gather(builds_request, return_exceptions=True))
+        if isinstance(builds_raw, BaseException):
+            fetch_errors.append(f"builds: {type(builds_raw).__name__}")
+            builds_raw = []
 
-    builds = [fmt_build(b) for b in builds_raw]
+        builds = [fmt_build(b) for b in builds_raw]
 
-    # --- Result summary ---
-    result_counts: dict[str, int] = {}
-    for b in builds:
-        r = b.get("result", "UNKNOWN")
-        result_counts[r] = result_counts.get(r, 0) + 1
+        # --- Result summary ---
+        result_counts: dict[str, int] = {}
+        for b in builds:
+            r = b.get("result", "UNKNOWN")
+            result_counts[r] = result_counts.get(r, 0) + 1
 
-    # --- Diagnose latest failure ---
-    diagnosis: dict | None = None
-    latest_failure = next(
-        (b for b in builds_raw if b.get("result") in _DIAGNOSABLE),
-        None,
-    )
-    if latest_failure and latest_failure.get("uuid"):
-        try:
-            diag_json = await diagnose_build(
-                ctx, uuid=latest_failure["uuid"], tenant=tenant, brief=True
-            )
-            diagnosis = json.loads(diag_json)
-        except Exception as exc:
-            diagnosis = {"error": f"diagnosis failed: {type(exc).__name__}"}
+        # --- Diagnose latest failure ---
+        diagnosis: dict | None = None
+        latest_failure = next(
+            (b for b in builds_raw if b.get("result") in _DIAGNOSABLE),
+            None,
+        )
+        if latest_failure and latest_failure.get("uuid"):
+            try:
+                diagnosis_request = asyncio.create_task(
+                    diagnose_build(ctx, uuid=latest_failure["uuid"], tenant=tenant, brief=True)
+                )
+                requests.append(diagnosis_request)
+                diagnosis = json.loads(await asyncio.shield(diagnosis_request))
+            except Exception as exc:
+                diagnosis = {"error": f"diagnosis failed: {type(exc).__name__}"}
+
+        (autoholds_raw,) = await asyncio.shield(
+            asyncio.gather(autoholds_request, return_exceptions=True)
+        )
+    except BaseException as cause:
+        await cancel_and_drain(requests, cause)
+        raise
+
+    if isinstance(autoholds_raw, BaseException):
+        fetch_errors.append(f"autoholds: {type(autoholds_raw).__name__}")
+        autoholds_raw = []
 
     # --- Format autoholds ---
     relevant_autoholds = []
