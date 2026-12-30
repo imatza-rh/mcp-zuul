@@ -1,10 +1,12 @@
 """Build and buildset tools."""
 
 import asyncio
+import contextlib
 import json
 import re
 from typing import Any
 
+import httpx
 from mcp.server.mcpserver import Context
 
 from ..classifier import Classification, classify_failure, determine_failure_phase
@@ -21,6 +23,7 @@ from ..helpers import (
     strip_ansi,
 )
 from ..helpers import tenant as _tenant
+from ..log_work import DIAGNOSIS, JUNIT, log_step, reserve, run_log_worker
 from ..parsers import _BROAD_ERROR_PATTERN, grep_log_context
 from ..server import mcp
 from ._cleanup import cancel_and_drain
@@ -31,6 +34,7 @@ from ._common import (
     _fetch_job_output,
     _no_log_url_error,
     _resolve,
+    log_request,
 )
 from ._diagnosis import _gather_diagnosis
 
@@ -70,8 +74,19 @@ async def _diagnostic_log(ctx: Context, log_url: str) -> tuple[str | None, list[
     except Exception:
         # Text logs are optional. Preserve structured evidence if unavailable.
         return None, [], False
-    text = strip_ansi(content.decode("utf-8", errors="replace"))
-    return text, await asyncio.to_thread(grep_log_context, text), truncated
+    text = content.decode("utf-8", errors="replace")
+    del content
+    text = strip_ansi(text)
+    try:
+        return text, await run_log_worker(grep_log_context, text), truncated
+    except httpx.TimeoutException:
+        return None, [], truncated
+
+
+async def _diagnostic_context(ctx: Context, log_url: str) -> tuple[list[list[dict]], bool]:
+    """Release the full log before waiting for sibling tasks when only context is needed."""
+    _, context, truncated = await _diagnostic_log(ctx, log_url)
+    return context, truncated
 
 
 def _reflect_on_diagnosis(
@@ -313,6 +328,7 @@ async def get_build(
 
 @mcp.tool(title="Build Failure Analysis", annotations=_READ_ONLY)
 @handle_errors
+@log_request
 async def get_build_failures(
     ctx: Context,
     uuid: str = "",
@@ -357,6 +373,7 @@ async def get_build_failures(
     if not log_url:
         return _no_log_url_error(build, uuid)
 
+    await reserve(DIAGNOSIS)
     playbooks, failed_tasks, json_ok = await _fetch_job_output(ctx, log_url)
 
     if json_ok:
@@ -379,7 +396,7 @@ async def get_build_failures(
         )
 
     # Structured parsing failed - fall back to text log grep
-    _, log_context, log_truncated = await _diagnostic_log(ctx, log_url)
+    log_context, log_truncated = await _diagnostic_context(ctx, log_url)
 
     return json.dumps(
         clean(
@@ -401,6 +418,7 @@ async def get_build_failures(
 
 @mcp.tool(title="Diagnose Build Failure", annotations=_READ_ONLY)
 @handle_errors
+@log_request
 async def diagnose_build(
     ctx: Context,
     uuid: str = "",
@@ -445,12 +463,14 @@ async def diagnose_build(
     if not log_url:
         return _no_log_url_error(build, uuid)
 
+    await reserve(DIAGNOSIS)
+
     # --- 1+2. Fetch structured failures and text log in parallel ---
     async def _check_fetch_output_log() -> bool:
         try:
             a = app(ctx)
             target = log_url.rstrip("/") + "/fetch-output.log"
-            resp = await pick_client(a, target).head(target, follow_redirects=True)
+            resp = await log_step(pick_client(a, target).head)(target, follow_redirects=True)
             return resp.status_code == 200
         except Exception:
             return False
@@ -487,15 +507,17 @@ async def diagnose_build(
     if classification is not None and (
         classification.category == "UNKNOWN" or classification.confidence in ("low", "medium")
     ):
-        classification, reflection = await asyncio.to_thread(
-            _reflect_on_diagnosis,
-            classification,
-            build_result=result,
-            log_text=log_text,
-            failed_tasks=failed_tasks,
-            playbooks=playbooks,
-            log_context=log_context,
-        )
+        # If the deadline expires, keep the first-pass diagnosis.
+        with contextlib.suppress(httpx.TimeoutException):
+            classification, reflection = await run_log_worker(
+                _reflect_on_diagnosis,
+                classification,
+                build_result=result,
+                log_text=log_text,
+                failed_tasks=failed_tasks,
+                playbooks=playbooks,
+                log_context=log_context,
+            )
 
     # Extract node name from nodeset for SSH debugging
     nodeset = build.get("nodeset")
@@ -603,6 +625,7 @@ async def diagnose_build(
 
 @mcp.tool(title="Batch Diagnose Builds", annotations=_READ_ONLY)
 @handle_errors
+@log_request
 async def batch_diagnose(
     ctx: Context,
     uuids: list[str],
@@ -623,7 +646,10 @@ async def batch_diagnose(
     if len(uuids) > 20:
         return error("Maximum 20 UUIDs per call")
 
-    sem = asyncio.Semaphore(5)
+    config = app(ctx).config
+    # Keep one slot for metadata-only rows even when a log reservation cannot fit.
+    log_slots = max(1, config.log_budget_mib // DIAGNOSIS)
+    sem = asyncio.Semaphore(min(5, config.log_max_active, log_slots))
 
     async def _diagnose_one(uuid: str) -> dict:
         async with sem:
@@ -646,6 +672,7 @@ async def batch_diagnose(
 
 @mcp.tool(title="Diagnose with Tests", annotations=_READ_ONLY)
 @handle_errors
+@log_request
 async def diagnose_and_test(
     ctx: Context,
     uuid: str = "",
@@ -686,6 +713,8 @@ async def diagnose_and_test(
     a = app(ctx)
     base = log_url.rstrip("/")
 
+    await reserve(DIAGNOSIS + JUNIT)
+
     # --- Parallel: fetch job-output + test manifest ---
     async def _fetch_tests() -> dict:
         data = await _load_test_results(a, base)
@@ -697,11 +726,11 @@ async def diagnose_and_test(
     (
         (playbooks, failed_tasks, _json_ok),
         test_data,
-        (_, log_context, log_truncated),
+        (log_context, log_truncated),
     ) = await _gather_diagnosis(
         _fetch_job_output(ctx, log_url),
         _fetch_tests(),
-        _diagnostic_log(ctx, log_url),
+        _diagnostic_context(ctx, log_url),
     )
 
     # --- Build diagnosis ---
@@ -893,6 +922,7 @@ async def get_buildset(
 
 @mcp.tool(title="Investigate Change", annotations=_READ_ONLY)
 @handle_errors
+@log_request
 async def investigate_change(
     ctx: Context,
     change: str,

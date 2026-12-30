@@ -8,6 +8,8 @@ from itertools import chain
 
 from pydantic_core import SchemaError, SchemaValidator, core_schema
 
+from .log_work import check_cancelled
+
 # Match str.splitlines() boundaries, including CRLF as one break.
 _OTHER_BREAKS = "\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
 _LINE_BREAK = re.compile(r"\r\n|[\n" + _OTHER_BREAKS + "]")
@@ -17,6 +19,13 @@ _BATCH_CHARS = 32 * 1024
 
 
 def iter_log_batches(text: str, start: int = 0) -> Iterator[tuple[int, list[str]]]:
+    """Check for caller cancellation between bounded batches of lines."""
+    for batch in _split_log_batches(text, start):
+        check_cancelled()
+        yield batch
+
+
+def _split_log_batches(text: str, start: int = 0) -> Iterator[tuple[int, list[str]]]:
     """Split in C, stopping each batch at a complete line (including CRLF)."""
     while start < len(text):
         mid = start + _BATCH_CHARS
@@ -76,6 +85,7 @@ def iter_log_counts(text: str, marker: int = -1) -> Iterator[tuple[int, int]]:
 def _next_break(text: str, pos: int) -> tuple[int, int]:
     """Find the next complete separator in bounded search windows."""
     while pos < len(text):
+        check_cancelled()
         stop = min(len(text), pos + _BATCH_CHARS)
         lf = text.find("\n", pos, stop)
         end = lf if lf >= 0 else stop

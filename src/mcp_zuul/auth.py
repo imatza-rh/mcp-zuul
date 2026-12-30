@@ -1,23 +1,46 @@
 """Kerberos / SPNEGO authentication for Zuul MCP server."""
 
+import asyncio
 import base64
 import logging
 import secrets
 from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.request import parse_http_list
 
 import httpx
 
 log = logging.getLogger("zuul-mcp")
 
 
+class TransientAuthError(RuntimeError):
+    """A fresh session may recover from a temporary sign-in failure."""
+
+
+def _status_error(status: int, message: str, *, callback: bool = False) -> RuntimeError:
+    # A spent or expired callback cannot be replayed. Start a fresh flow.
+    if status in (500, 502, 503, 504) or (callback and status == 400):
+        return TransientAuthError(message)
+    return RuntimeError(message)
+
+
 def _follow_redirect(resp: httpx.Response) -> str | None:
-    """Extract the Location header from a redirect response."""
+    """Resolve an auth redirect against the current hop and reject TLS downgrades."""
     if resp.status_code not in (301, 302, 303, 307, 308):
         return None
     location = resp.headers.get("location")
     if not location:
         raise RuntimeError(f"Kerberos auth: {resp.status_code} redirect has no Location header")
-    return location
+    # HTTPX resolves relative Location against the response URL even when
+    # follow_redirects=False. A fresh client.get(location) uses Zuul's base URL.
+    target = resp.next_request.url if resp.next_request else httpx.URL(location)
+    if (
+        not target.host
+        or target.userinfo
+        or target.scheme not in ("http", "https")
+        or (target.scheme == "http" and (not resp.next_request or resp.url.scheme != "http"))
+    ):
+        raise RuntimeError("Kerberos auth: unsafe redirect")
+    return str(target)
 
 
 def _extract_oidc_params(url: str) -> tuple[str, str, str, str] | None:
@@ -39,6 +62,47 @@ def _extract_oidc_params(url: str) -> tuple[str, str, str, str] | None:
     return client_id, redirect_uri, token_url, authorize_url
 
 
+def _decode_challenge(www_auth: str) -> bytes | None:
+    """Select a Negotiate challenge, respecting commas inside quoted auth parameters."""
+    for challenge in parse_http_list(www_auth):
+        parts = challenge.split(maxsplit=1)
+        if not parts or parts[0].lower() != "negotiate":
+            continue
+        if len(parts) == 1:
+            return None  # Bare Negotiate starts a fresh exchange.
+        try:
+            token = base64.b64decode(parts[1], validate=True)
+        except ValueError:
+            raise RuntimeError("Kerberos auth: invalid Negotiate challenge") from None
+        # Some Python versions accept surplus padding even in strict mode.
+        if base64.b64encode(token).decode("ascii") != parts[1]:
+            raise RuntimeError("Kerberos auth: invalid Negotiate challenge")
+        return token
+    raise RuntimeError("Kerberos auth: server did not offer Negotiate")
+
+
+def _spnego_token(host: str | None, www_auth: str) -> bytes:
+    """Keep blocking GSSAPI work off the event loop and away from client state."""
+    in_token = _decode_challenge(www_auth)
+    import gssapi
+
+    if not host:
+        raise RuntimeError("Kerberos auth: missing service host")
+    spn = gssapi.Name(f"HTTP@{host}", gssapi.NameType.hostbased_service)
+    ctx = gssapi.SecurityContext(name=spn, usage="initiate")
+
+    try:
+        out_token = ctx.step(in_token)
+    except gssapi.exceptions.GSSError:
+        raise RuntimeError(
+            "Kerberos auth: SPNEGO token generation failed (is your ticket valid? run kinit)"
+        ) from None
+
+    if not out_token:
+        raise RuntimeError("Kerberos auth: SPNEGO context produced no token")
+    return bytes(out_token)
+
+
 async def kerberos_auth(client: httpx.AsyncClient, base_url: str) -> None:
     """Authenticate via SPNEGO/Kerberos against an OIDC-protected Zuul.
 
@@ -52,8 +116,6 @@ async def kerberos_auth(client: httpx.AsyncClient, base_url: str) -> None:
 
     Requires a valid Kerberos ticket (run ``kinit`` first).
     """
-    import gssapi
-
     max_hops = 10
     url = f"{base_url}/api/tenants"
 
@@ -79,47 +141,18 @@ async def kerberos_auth(client: httpx.AsyncClient, base_url: str) -> None:
             break
 
     if resp.status_code == 200:
-        log.info("Kerberos auth: session still valid after cookie clear")
-        if oidc_params:
-            try:
-                await _acquire_admin_jwt(client, *oidc_params)
-            except Exception:
-                log.warning("JWT acquisition failed (admin API may not work)", exc_info=True)
-        verify_resp = await client.get(f"{base_url}/api/tenants", follow_redirects=True)
-        if verify_resp.status_code != 200:
-            raise RuntimeError(
-                f"Kerberos auth: session verification failed "
-                f"(status {verify_resp.status_code} after auth). "
-                f"Try restarting the MCP server or running kinit."
-            )
+        await _finish_login(client, base_url, oidc_params)
         return
     if resp.status_code != 401:
-        raise RuntimeError(
-            f"Kerberos auth: expected 401 Negotiate challenge, got {resp.status_code}"
+        raise _status_error(
+            resp.status_code,
+            f"Kerberos auth: expected 401 Negotiate challenge, got {resp.status_code}",
         )
     www_auth = resp.headers.get("www-authenticate", "")
-    if "negotiate" not in www_auth.lower():
-        raise RuntimeError(f"Kerberos auth: server did not offer Negotiate (got: {www_auth})")
 
     # Generate SPNEGO token for the SSO host.
     host = urlparse(url).hostname
-    spn = gssapi.Name(f"HTTP@{host}", gssapi.NameType.hostbased_service)
-    ctx = gssapi.SecurityContext(name=spn, usage="initiate")
-
-    in_token = None
-    parts = www_auth.strip().split()
-    if len(parts) >= 2 and parts[0].lower() == "negotiate":
-        in_token = base64.b64decode(parts[1])
-
-    try:
-        out_token = ctx.step(in_token)
-    except gssapi.exceptions.GSSError as e:
-        raise RuntimeError(
-            f"Kerberos auth: SPNEGO token generation failed (is your ticket valid? run kinit): {e}"
-        ) from e
-
-    if not out_token:
-        raise RuntimeError("Kerberos auth: SPNEGO context produced no token")
+    out_token = await asyncio.to_thread(_spnego_token, host, www_auth)
 
     # Send the authenticated request to the SSO endpoint.
     resp = await client.get(
@@ -129,33 +162,52 @@ async def kerberos_auth(client: httpx.AsyncClient, base_url: str) -> None:
     )
 
     # Follow remaining redirects (SSO callback -> Zuul session).
+    followed_callback = False
     for _ in range(max_hops):
         location = _follow_redirect(resp)
         if location:
+            followed_callback = True
             resp = await client.get(location, follow_redirects=False)
         else:
             break
 
     if resp.status_code != 200:
-        raise RuntimeError(f"Kerberos auth: final response was {resp.status_code}, expected 200")
-    log.info("Kerberos authentication successful (session established)")
+        raise _status_error(
+            resp.status_code,
+            f"Kerberos auth: final response was {resp.status_code}, expected 200",
+            callback=followed_callback,
+        )
+    await _finish_login(client, base_url, oidc_params)
 
-    # Phase 2: acquire JWT for admin API endpoints.
+
+async def _finish_login(
+    client: httpx.AsyncClient,
+    base_url: str,
+    oidc_params: tuple[str, str, str, str] | None,
+) -> None:
     if oidc_params:
         try:
             await _acquire_admin_jwt(client, *oidc_params)
         except Exception:
-            log.warning("JWT acquisition failed (admin API may not work)", exc_info=True)
+            log.warning("JWT acquisition failed (admin API may not work)")
 
-    # Verify the session actually works — a stale client can complete
-    # the auth ceremony without establishing a usable session.
-    verify_resp = await client.get(f"{base_url}/api/tenants", follow_redirects=True)
-    if verify_resp.status_code != 200:
-        raise RuntimeError(
-            f"Kerberos auth: session verification failed "
-            f"(status {verify_resp.status_code} after auth). "
-            f"Try restarting the MCP server or running kinit."
+    # An IdP can return a login page with HTTP 200. Require the Zuul endpoint
+    # itself to return a tenant list before allowing protected operations.
+    response = await client.get(f"{base_url}/api/tenants", follow_redirects=False)
+    if response.status_code != 200:
+        raise _status_error(
+            response.status_code,
+            f"Kerberos auth: session verification failed (status {response.status_code}).",
         )
+    try:
+        tenants = response.json()
+    except ValueError:
+        tenants = None
+    if not isinstance(tenants, list) or not all(
+        isinstance(item, dict) and isinstance(item.get("name"), str) for item in tenants
+    ):
+        raise RuntimeError("Kerberos auth: expected a Zuul tenant list")
+    log.info("Kerberos session verified")
 
 
 async def _acquire_admin_jwt(
@@ -172,8 +224,6 @@ async def _acquire_admin_jwt(
     authenticates using the Kerberos ticket and redirects to the callback
     with a fresh auth code. We intercept the code and exchange it for a JWT.
     """
-    import gssapi
-
     # Build a fresh OIDC authorize URL with new state/nonce.
     expected_state = secrets.token_urlsafe(24)
     params = {
@@ -200,11 +250,7 @@ async def _acquire_admin_jwt(
         if location_code:
             returned_state = qs.get("state", [None])[0]
             if returned_state != expected_state:
-                log.warning(
-                    "JWT acquisition: OIDC state mismatch (expected %s, got %s)",
-                    expected_state,
-                    returned_state,
-                )
+                log.warning("JWT acquisition: OIDC state mismatch")
                 return
             code = location_code
             break
@@ -212,27 +258,17 @@ async def _acquire_admin_jwt(
         resp = await client.get(location, follow_redirects=False)
         if resp.status_code == 401:
             www_auth = resp.headers.get("www-authenticate", "")
-            if "negotiate" in www_auth.lower():
-                host = urlparse(location).hostname
-                spn = gssapi.Name(f"HTTP@{host}", gssapi.NameType.hostbased_service)
-                ctx = gssapi.SecurityContext(name=spn, usage="initiate")
-                in_token = None
-                parts = www_auth.strip().split()
-                if len(parts) >= 2 and parts[0].lower() == "negotiate":
-                    in_token = base64.b64decode(parts[1])
-                try:
-                    out_token = ctx.step(in_token)
-                except gssapi.exceptions.GSSError:
-                    log.warning("JWT acquisition: SPNEGO re-negotiate failed")
-                    return
-                if out_token:
-                    resp = await client.get(
-                        location,
-                        headers={
-                            "Authorization": f"Negotiate {base64.b64encode(out_token).decode()}"
-                        },
-                        follow_redirects=False,
-                    )
+            host = urlparse(location).hostname
+            try:
+                out_token = await asyncio.to_thread(_spnego_token, host, www_auth)
+            except RuntimeError:
+                log.warning("JWT acquisition: SPNEGO re-negotiate failed")
+                return
+            resp = await client.get(
+                location,
+                headers={"Authorization": f"Negotiate {base64.b64encode(out_token).decode()}"},
+                follow_redirects=False,
+            )
 
     if not code:
         log.warning("JWT acquisition: no auth code captured, admin API may not work")

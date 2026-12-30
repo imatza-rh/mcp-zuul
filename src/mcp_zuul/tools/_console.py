@@ -4,20 +4,19 @@ import asyncio
 import codecs
 import collections
 import json
-import logging
 import re
 import ssl
 from collections.abc import AsyncIterable, AsyncIterator
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 
+import httpx
 from mcp.server.mcpserver import Context
 
-from ..auth import kerberos_auth
 from ..errors import handle_errors
 from ..helpers import AppContext, app, error, safepath, strip_ansi
 from ..server import mcp
 from ._common import _READ_ONLY, _resolve
 
-log = logging.getLogger("zuul-mcp")
 _MAX_CONSOLE_LINE = 4096
 _INCOMPLETE_ANSI = re.compile(r"\x1b(?:\[[0-9;]*)?\Z")
 
@@ -29,17 +28,19 @@ def _import_websockets():
     return websockets
 
 
-def _cookie_header(a: AppContext) -> dict[str, str]:
-    """Build HTTP headers with session cookies from the httpx client.
-
-    Kerberos auth stores session cookies on the httpx client; these must
-    be forwarded to the WebSocket HTTP upgrade request since the websockets
-    library doesn't share the httpx cookie jar.
-    """
-    if not a.client.cookies:
-        return {}
-    cookie_val = "; ".join(f"{n}={v}" for n, v in a.client.cookies.items())
-    return {"Cookie": cookie_val}
+def _cookie_header(a: AppContext, upgrade_url: httpx.URL) -> dict[str, str]:
+    """Select cookies for this HTTP upgrade without changing the shared jar."""
+    # The default Netscape policy also sends host-only cookies to subdomains.
+    # Enforce exact host matching and let the jar handle Secure, expiry, path
+    # boundaries and ordering of duplicate names.
+    policy = DefaultCookiePolicy(strict_ns_domain=DefaultCookiePolicy.DomainStrictNonDomain)
+    jar = CookieJar(policy)
+    for cookie in a.client.cookies.jar:
+        jar.set_cookie(cookie)
+    request = httpx.Request("GET", upgrade_url)
+    httpx.Cookies(jar).set_cookie_header(request)
+    value = request.headers.get("cookie")
+    return {"Cookie": value} if value else {}
 
 
 async def _console_chunks(ws: AsyncIterable[str | bytes], timeout: int) -> AsyncIterator[str]:
@@ -48,7 +49,15 @@ async def _console_chunks(ws: AsyncIterable[str | bytes], timeout: int) -> Async
     deadline = asyncio.timeout(timeout)
     try:
         async with deadline:
+            # Buffered messages can complete immediately. Let timeout and
+            # cancellation callbacks run even under a continuous burst.
+            frames = size = 0
             async for message in ws:
+                frames += 1
+                size += len(message)
+                if frames >= 64 or size >= 256 * 1024:
+                    await asyncio.sleep(0)
+                    frames = size = 0
                 if isinstance(message, str):
                     # Text messages cannot complete a partial binary character.
                     yield decoder.decode(b"", final=True) + message
@@ -75,13 +84,19 @@ async def _ws_stream(
     Returns (buffer, total_lines, truncated_lines).
     Raises websockets exceptions on connection/protocol errors.
     """
-    async with websockets.connect(
+    connection = websockets.connect(
         ws_url,
         ssl=ssl_ctx,
         additional_headers=additional_headers or None,
         open_timeout=10,
         close_timeout=5,
-    ) as ws:
+    )
+    # Never replay a Cookie header or the first message (possibly containing
+    # a JWT) to a redirect target. Override only this connection's hook.
+    if not hasattr(connection, "process_redirect"):
+        raise ValueError("WebSocket client cannot disable redirects")
+    connection.process_redirect = lambda exc: exc
+    async with connection as ws:
         await ws.send(json.dumps(init_msg))
 
         buffer: collections.deque[str] = collections.deque(maxlen=lines)
@@ -89,6 +104,14 @@ async def _ws_stream(
         pending = ""
         clipped = False
         async for text in _console_chunks(ws, timeout):
+            # Split small complete frames in C. Keep the streaming path for
+            # fragments and large frames to bound allocations and preserve clipping.
+            if not pending and len(text) <= _MAX_CONSOLE_LINE and text.endswith("\n"):
+                for line in text.split("\n"):
+                    if line:
+                        buffer.append(strip_ansi(line))
+                        total_lines += 1
+                continue
             # A line may span any number of messages. After reaching the limit,
             # skip to the next newline without copying the remainder.
             start = 0
@@ -147,15 +170,21 @@ async def stream_build_console(
 
     a = app(ctx)
 
-    # Build WebSocket URL from API base URL
-    base = a.config.base_url
-    if base.startswith("https://"):
-        ws_url = "wss://" + base[len("https://") :]
-    elif base.startswith("http://"):
-        ws_url = "ws://" + base[len("http://") :]
-    else:
-        return error(f"Cannot build WebSocket URL from base: {base}")
-    ws_url = f"{ws_url}/api/tenant/{safepath(t)}/console-stream"
+    if t == "." or "/" in t or "\\" in t:
+        return error("Invalid tenant path segment")
+    try:
+        upgrade_url = httpx.URL(f"{a.config.base_url}/api/tenant/{safepath(t)}/console-stream")
+    except httpx.InvalidURL:
+        return error("Cannot build WebSocket URL from configured base")
+    if (
+        upgrade_url.scheme not in ("http", "https")
+        or not upgrade_url.host
+        or upgrade_url.userinfo
+        or upgrade_url.query
+        or upgrade_url.fragment
+    ):
+        return error("Cannot build WebSocket URL from configured base")
+    ws_url = str(upgrade_url.copy_with(scheme="wss" if upgrade_url.scheme == "https" else "ws"))
 
     # SSL context for wss:// connections.
     ssl_ctx: ssl.SSLContext | bool | None = None
@@ -172,10 +201,10 @@ async def stream_build_console(
     if a.config.auth_token:
         init_msg["token"] = a.config.auth_token
 
-    # Session cookies from Kerberos auth (sent during HTTP upgrade)
-    ws_headers = _cookie_header(a)
-
+    await a.ensure_authenticated()
     for _attempt in range(2):
+        gen = a._auth_generation
+        ws_headers = _cookie_header(a, upgrade_url)
         try:
             buffer, total_lines, truncated_lines = await _ws_stream(
                 websockets, ws_url, ssl_ctx, ws_headers, init_msg, lines, timeout
@@ -186,13 +215,7 @@ async def stream_build_console(
 
             # Re-authenticate on 401 when using Kerberos (session expired)
             if code == 401 and a.config.use_kerberos and _attempt == 0:
-                gen = a._auth_generation
-                async with a._auth_lock:
-                    if a._auth_generation == gen:
-                        log.info("WebSocket 401, re-authenticating via Kerberos")
-                        await kerberos_auth(a.client, a.config.base_url)
-                        a._auth_generation += 1
-                ws_headers = _cookie_header(a)
+                await a.ensure_authenticated(challenge=gen)
                 continue
 
             if code == 401:

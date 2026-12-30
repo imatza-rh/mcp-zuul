@@ -5,20 +5,31 @@ import concurrent.futures
 import json
 import logging
 import re
+import secrets
 import ssl
 import time as _time
+from collections import deque
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, cast
 from urllib.parse import quote, urlparse
 
 import httpx
+from anyio import CancelScope
 from mcp.server.mcpserver import Context
 
+from . import auth
 from .auth import kerberos_auth
 from .config import Config
+from .log_work import LogCapacity, log_step, read_timeout, remaining_log_time
 
 log = logging.getLogger("zuul-mcp")
+
+# Keep login backoff independent of the HTTP retry delay in tests.
+_login_sleep = asyncio.sleep
+_CLOSE_TIMEOUT = 2.0
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 
@@ -33,6 +44,98 @@ class AppContext:
     _auth_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     _auth_generation: int = field(default=0, repr=False)
     grep_executor: concurrent.futures.ThreadPoolExecutor | None = field(default=None, repr=False)
+    _read_retries: deque[float] = field(default_factory=deque, repr=False)
+    log_capacity: LogCapacity = field(init=False, repr=False)
+    _login_pending: bool = field(init=False, repr=False)
+    _login_failures: int = field(default=0, init=False, repr=False)
+    _last_login_timed_out: bool = field(default=False, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self.log_capacity = LogCapacity(self.config)
+        self._login_pending = self.config.use_kerberos
+
+    async def ensure_authenticated(self, *, challenge: int | None = None) -> None:
+        """Serialize first login and refresh. Never expose an unverified session."""
+        if challenge is None and not self._login_pending:
+            return
+
+        failures = self._login_failures
+        deadline = asyncio.get_running_loop().time() + min(
+            self.config.timeout, remaining_log_time()
+        )
+        async with read_timeout(deadline), self._auth_lock:
+            refresh = challenge is not None and challenge == self._auth_generation
+            if not refresh and not self._login_pending:
+                return
+            # Waiters and late challenges share the result of the same exchange.
+            if failures != self._login_failures or (challenge is not None and not refresh):
+                if self._last_login_timed_out:
+                    raise httpx.TimeoutException("Kerberos login deadline exceeded")
+                raise ValueError("Kerberos authentication failed. Retry the request.")
+            if asyncio.get_running_loop().time() >= deadline:
+                raise httpx.TimeoutException("Kerberos login deadline exceeded")
+            if refresh:
+                # Invalidate the challenged generation even if refresh is cancelled.
+                self._auth_generation += 1
+                self._login_pending = True
+                log.info("Session expired, re-authenticating via Kerberos")
+            try:
+                await self._login(attempts=1 if refresh else 3)
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise httpx.TimeoutException("Kerberos login deadline exceeded")
+                self._login_pending = False
+            finally:
+                if self._login_pending:
+                    # Discard late credentials, but distinguish expiry from rejection for waiters.
+                    self._last_login_timed_out = asyncio.get_running_loop().time() >= deadline
+                    self._login_failures += 1
+                    self.client.cookies.clear()
+                    self.client.headers.pop("authorization", None)
+
+    async def _login(self, *, attempts: int) -> None:
+        for attempt in range(attempts):
+            try:
+                await kerberos_auth(self.client, self.config.base_url)
+                return
+            except (
+                auth.TransientAuthError,
+                httpx.NetworkError,
+                httpx.TimeoutException,
+                httpx.RemoteProtocolError,
+            ) as exc:
+                if isinstance(exc, httpx.ConnectError) and is_ssl_error(exc):
+                    raise ValueError(
+                        "SSL certificate verification failed during Kerberos authentication. "
+                        "Check the server certificate and trusted CA configuration."
+                    ) from None
+                if attempt + 1 == attempts:
+                    if isinstance(exc, httpx.RemoteProtocolError):
+                        raise httpx.RemoteProtocolError(
+                            "Kerberos authentication unavailable"
+                        ) from None
+                    raise ValueError(
+                        "Kerberos authentication unavailable. Retry the request."
+                    ) from None
+                log.warning("Temporary Kerberos failure (%s), retrying", type(exc).__name__)
+                await _login_sleep(0.5 * 2**attempt)
+            except Exception:
+                # Authentication errors can include signed redirects, tickets or OIDC state.
+                raise ValueError(
+                    "Kerberos authentication failed. Check your ticket with klist or run kinit."
+                ) from None
+
+    def allow_read_retry(self, now: float) -> bool:
+        """Allow one full 20-build batch of transient retries per rolling minute.
+
+        This runs without an await on the lifespan's event loop. First attempts,
+        authentication challenges and writes do not consume read retry slots.
+        """
+        while self._read_retries and self._read_retries[0] <= now - 60:
+            self._read_retries.popleft()
+        if len(self._read_retries) >= 20:
+            return False
+        self._read_retries.append(now)
+        return True
 
 
 def require_context(ctx: Context | None) -> Context:
@@ -66,40 +169,150 @@ def safepath(value: str) -> str:
     return quote(value, safe="/")
 
 
+class _ClosingStream(httpx.AsyncByteStream):
+    """Protect both HTTPX's automatic EOF close and our early close."""
+
+    def __init__(self, stream: httpx.AsyncByteStream) -> None:
+        self._stream = stream
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self._stream.__aiter__()
+
+    async def _close(self) -> None:
+        try:
+            async with asyncio.timeout(_CLOSE_TIMEOUT):
+                await self._stream.aclose()
+        except TimeoutError:
+            raise httpx.TimeoutException("Response close timed out") from None
+
+    async def aclose(self) -> None:
+        # HTTPX marks a response closed before awaiting its stream. A second
+        # response.aclose() cannot complete a cancelled first attempt.
+        task = asyncio.create_task(self._close())
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Only a cancelled caller needs a shield from recurring AnyIO
+            # cancellation. Preserve that cancellation even if closing fails.
+            with CancelScope(shield=True):
+                drain = asyncio.gather(task, return_exceptions=True)
+                while not drain.done():
+                    with suppress(asyncio.CancelledError):
+                        await asyncio.shield(drain)
+            raise
+
+
+@dataclass
+class _ReadRetry:
+    """One transient retry shared by all attempts at a single logical GET."""
+
+    app: AppContext
+    deadline: float
+    used: bool = False
+
+    def check_deadline(self) -> None:
+        # Ready transports can complete without yielding to asyncio's timers.
+        remaining_log_time()
+        if asyncio.get_running_loop().time() >= self.deadline:
+            raise httpx.TimeoutException("Read deadline exceeded")
+
+    def claim(self) -> bool:
+        self.check_deadline()
+        if self.used or not self.app.allow_read_retry(_time.monotonic()):
+            return False
+        self.used = True
+        return True
+
+    @asynccontextmanager
+    async def open(
+        self,
+        client: httpx.AsyncClient,
+        url: str | httpx.URL,
+        *,
+        params: dict | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: httpx.Timeout | None = None,
+        follow_redirects: bool,
+    ) -> AsyncIterator[httpx.Response]:
+        """Retry only a disconnect while awaiting the original GET's headers."""
+        while True:
+            self.check_deadline()
+            if client is self.app.client and self.app._login_pending:
+                await self.app.ensure_authenticated()
+                self.check_deadline()
+            request = client.build_request(
+                "GET", url, params=params, headers=headers, timeout=timeout or client.timeout
+            )
+            try:
+                response = await client.send(
+                    request,
+                    stream=True,
+                    follow_redirects=follow_redirects,
+                )
+                break
+            except httpx.RemoteProtocolError as exc:
+                # HTTPX exposes no dedicated exception for httpcore's pre-response EOF.
+                # A redirect creates a new request. Never replay the redirect chain.
+                if (
+                    str(exc) != "Server disconnected without sending a response."
+                    or exc.request is not request
+                    or not self.claim()
+                ):
+                    raise
+                log.info("GET disconnected before response headers, retrying once")
+                await asyncio.sleep((50 + secrets.randbelow(51)) / 1000)
+        if not response.is_closed and isinstance(response.stream, httpx.AsyncByteStream):
+            response.stream = _ClosingStream(response.stream)
+        try:
+            yield response
+        except asyncio.CancelledError:
+            # A failed or timed-out close must not replace caller cancellation.
+            with suppress(Exception):
+                await response.aclose()
+            raise
+        finally:
+            if not response.is_closed:
+                await response.aclose()
+
+
 async def api(ctx: Context, path: str, params: dict | None = None) -> Any:
     """Make an authenticated GET request to the Zuul API.
 
-    Retries once on 500/503 (transient server errors, LB hiccups) and
+    Retries once on 500/503 or a disconnect before response headers and
     re-authenticates via Kerberos on 401.
     """
     a = app(ctx)
+    deadline = asyncio.get_running_loop().time() + min(a.config.timeout, remaining_log_time())
+    async with read_timeout(deadline):
+        await a.ensure_authenticated()
+        return await _read_api(a, path, params, deadline)
+
+
+async def _read_api(a: AppContext, path: str, params: dict | None, deadline: float) -> Any:
+    retry = _ReadRetry(a, deadline)
+
     # Use an absolute URL so deployments behind a sub-path (e.g. /zuul/) work.
     # A path-absolute reference like "/api/..." would strip any prefix from
     # base_url during httpx URL resolution (RFC 3986 §5.2).
     url = f"{a.config.base_url}/api{path}"
 
-    for attempt in range(2):
-        resp = await a.client.get(url, params=params)
-
-        # Re-authenticate if the session expired (Kerberos only).
-        # Note: 302 is never seen here because client uses follow_redirects=True;
-        # httpx follows the OIDC redirect chain and we see the final 401.
-        if resp.status_code == 401 and a.config.use_kerberos:
-            gen = a._auth_generation
-            async with a._auth_lock:
-                if a._auth_generation == gen:
-                    log.info("Session expired, re-authenticating via Kerberos")
-                    await kerberos_auth(a.client, a.config.base_url)
-                    a._auth_generation += 1
-            resp = await a.client.get(url, params=params)
-
-        # Retry once on 500/503 (transient server errors, LB hiccups).
-        if resp.status_code in (500, 503) and attempt == 0:
-            log.info("API returned %d for %s, retrying in 2s", resp.status_code, path)
-            await asyncio.sleep(2)
+    refreshed = False
+    while True:
+        gen = a._auth_generation
+        async with retry.open(
+            a.client, url, params=params, follow_redirects=a.client.follow_redirects
+        ) as resp:
+            await resp.aread()
+        retry.check_deadline()
+        if resp.status_code == 401 and a.config.use_kerberos and not refreshed:
+            await a.ensure_authenticated(challenge=gen)
+            refreshed = True
             continue
 
-        break
+        if resp.status_code not in (500, 503) or not retry.claim():
+            break
+        log.info("API GET returned %d, retrying in 2s", resp.status_code)
+        await asyncio.sleep(2)
 
     resp.raise_for_status()
     try:
@@ -131,6 +344,8 @@ async def _api_mutate(ctx: Context, method: str, path: str, body: dict | None = 
         return await a.client.delete(url, follow_redirects=False)
 
     for attempt in range(2):
+        await a.ensure_authenticated()
+        gen = a._auth_generation
         resp = await _send()
 
         # 302/301/303 = OIDC redirect (session expired). Don't follow —
@@ -138,16 +353,11 @@ async def _api_mutate(ctx: Context, method: str, path: str, body: dict | None = 
         # 401 = direct auth challenge from the endpoint.
         # Both cases trigger Kerberos re-auth and retry.
         if resp.status_code in (301, 302, 303, 401) and a.config.use_kerberos:
-            gen = a._auth_generation
-            async with a._auth_lock:
-                if a._auth_generation == gen:
-                    log.info("Session expired, re-authenticating via Kerberos")
-                    await kerberos_auth(a.client, a.config.base_url)
-                    a._auth_generation += 1
+            await a.ensure_authenticated(challenge=gen)
             resp = await _send()
 
         if resp.status_code in (500, 503) and attempt == 0:
-            log.info("API returned %d for %s %s, retrying in 2s", resp.status_code, method, path)
+            log.info("API %s returned %d, retrying in 2s", method, resp.status_code)
             await asyncio.sleep(2)
             continue
         break
@@ -182,11 +392,36 @@ _MAX_FETCH_BYTES = 20 * 1024 * 1024  # 20 MB (for JSON log files)
 _STREAM_DEADLINE_SECS = 300  # 5 minutes total streaming deadline
 
 
-def pick_client(a: AppContext, url: str) -> httpx.AsyncClient:
-    """Pick the right HTTP client based on log host vs API host."""
-    api_host = urlparse(a.config.base_url).hostname
-    log_host = urlparse(url).hostname
-    return a.client if log_host == api_host else a.log_client
+def pick_client(a: AppContext, url: str | httpx.URL) -> httpx.AsyncClient:
+    """Use authenticated requests only for the configured API origin."""
+    api = httpx.URL(a.config.base_url)
+    target = httpx.URL(url) if isinstance(url, str) else url
+    if (api.scheme, api.host, api.port) == (target.scheme, target.host, target.port):
+        return a.client
+    return a.log_client
+
+
+@dataclass(slots=True, repr=False)
+class _LogRead:
+    """Bounded decoded data without retaining the original response stream."""
+
+    status_code: int
+    headers: httpx.Headers
+    request: httpx.Request
+    content: bytes
+    truncated: bool
+
+    def as_response(self) -> httpx.Response:
+        # aiter_bytes() decoded the content. Preserve duplicate headers and
+        # let HTTPX recalculate the length only for consumers of a Response.
+        headers = [
+            (key, value)
+            for key, value in self.headers.multi_items()
+            if key.lower() not in ("content-encoding", "content-length")
+        ]
+        return httpx.Response(
+            self.status_code, headers=headers, content=self.content, request=self.request
+        )
 
 
 async def _stream_response(
@@ -194,42 +429,42 @@ async def _stream_response(
     url: str,
     *,
     max_bytes: int,
-    headers: dict[str, str] | None = None,
-) -> tuple[httpx.Response, bool]:
-    """Core streaming function with size limit and Kerberos re-auth.
+) -> _LogRead:
+    """Read a bounded log with shared retries, auth refresh and decoding fallback."""
+    # Use exactly the URL checked for origin when building every fresh GET.
+    target = httpx.URL(url)
+    if target.scheme not in ("http", "https"):
+        raise ValueError(f"Invalid URL scheme: {target.scheme!r}")
 
-    Single implementation backing both ``fetch_log_url`` (returns Response)
-    and ``stream_log`` (returns bytes + truncated flag).
+    http = pick_client(a, target)
+    if http is a.client:
+        await a.ensure_authenticated()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + min(_STREAM_DEADLINE_SECS, remaining_log_time())
+    retry = _ReadRetry(a, deadline)
+    headers = None
 
-    Returns:
-        Tuple of (response, truncated). Does not raise on 404 — callers
-        should check ``response.status_code``.
-    """
-    scheme = urlparse(url).scheme
-    if scheme not in ("http", "https"):
-        raise ValueError(f"Invalid URL scheme: {scheme!r}")
-    http = pick_client(a, url)
-
-    async def _fetch() -> tuple[httpx.Response, bool]:
+    async def _fetch() -> _LogRead:
         chunks: list[bytes] = []
         size = 0
         truncated = False
-        deadline = _time.monotonic() + _STREAM_DEADLINE_SECS
         # Use a longer read timeout for streaming — the client-level timeout
         # (default 30s) is too short for large logs.  The deadline timer above
         # caps total transfer time independently.
         stream_timeout = httpx.Timeout(
             connect=30.0, read=_STREAM_DEADLINE_SECS, write=30.0, pool=30.0
         )
-        async with http.stream(
-            "GET", url, follow_redirects=True, headers=headers, timeout=stream_timeout
+        started = _time.perf_counter()
+        async with retry.open(
+            http, target, follow_redirects=True, headers=headers, timeout=stream_timeout
         ) as resp:
+            received = _time.perf_counter()
             status = resp.status_code
             hdrs = resp.headers
             req = resp.request
             if status != 404:
                 async for chunk in resp.aiter_bytes():
-                    if _time.monotonic() > deadline:
+                    if loop.time() > deadline:
                         truncated = True
                         break
                     size += len(chunk)
@@ -239,32 +474,43 @@ async def _stream_response(
                         truncated = True
                         break
                     chunks.append(chunk)
-        # aiter_bytes() already applies Content-Encoding. Rebuild the decoded
-        # representation and let HTTPX recalculate the bounded content length.
-        decoded_headers = [
-            (key, value)
-            for key, value in hdrs.multi_items()
-            if key.lower() not in ("content-encoding", "content-length")
-        ]
-        return httpx.Response(
-            status_code=status, headers=decoded_headers, content=b"".join(chunks), request=req
-        ), truncated
+        if log.isEnabledFor(logging.DEBUG):
+            log.debug(
+                "Log response status=%d headers_ms=%.1f body_ms=%.1f bytes_bucket=%s truncated=%s",
+                status,
+                (received - started) * 1000,
+                (_time.perf_counter() - received) * 1000,
+                "small" if size < 65536 else "medium" if size < 1048576 else "large",
+                truncated,
+            )
+        return _LogRead(status, hdrs, req, b"".join(chunks), truncated)
 
-    resp, truncated = await _fetch()
-
-    # Re-authenticate on 401 (Kerberos only, API client only)
-    if resp.status_code == 401 and a.config.use_kerberos and http is a.client:
+    # Permit one auth refresh and one identity fallback across all attempts.
+    refreshed = False
+    while True:
         gen = a._auth_generation
-        async with a._auth_lock:
-            if a._auth_generation == gen:
-                log.info("Session expired, re-authenticating via Kerberos")
-                await kerberos_auth(a.client, a.config.base_url)
-                a._auth_generation += 1
-        resp, truncated = await _fetch()
+        try:
+            result = await _fetch()
+        except httpx.DecodingError:
+            if headers is not None:
+                raise
+            log.info("Log decoding failed, retrying without compression")
+            headers = {"Accept-Encoding": "identity"}
+            continue
 
-    return resp, truncated
+        if (
+            result.status_code != 401
+            or not a.config.use_kerberos
+            or http is not a.client
+            or refreshed
+        ):
+            return result
+        retry.check_deadline()
+        await a.ensure_authenticated(challenge=gen)
+        refreshed = True
 
 
+@log_step
 async def fetch_log_url(
     a: AppContext, url: str, *, max_bytes: int = _MAX_FETCH_BYTES
 ) -> httpx.Response:
@@ -274,27 +520,14 @@ async def fetch_log_url(
     unbounded memory consumption from large log files. A byte or time limit
     sets response.extensions["truncated"] even if the prefix looks complete.
     """
-    try:
-        resp, truncated = await _stream_response(a, url, max_bytes=max_bytes)
-    except httpx.DecodingError:
-        # Corrupted gzip — retry without compression so the server
-        # sends raw bytes instead of a broken Content-Encoding: gzip.
-        log.info("DecodingError fetching %s, retrying without compression", url)
-        try:
-            resp, truncated = await _stream_response(
-                a, url, max_bytes=max_bytes, headers={"Accept-Encoding": "identity"}
-            )
-        except httpx.DecodingError:
-            # Server ignored Accept-Encoding: identity and sent corrupt
-            # Content-Encoding: gzip again.  Re-raise so callers can
-            # fall back to text-based diagnosis.
-            log.warning("DecodingError persists after identity retry for %s", url)
-            raise
-    if truncated:
+    result = await _stream_response(a, url, max_bytes=max_bytes)
+    resp = result.as_response()
+    if result.truncated:
         resp.extensions["truncated"] = True
     return resp
 
 
+@log_step
 async def stream_log(a: AppContext, url: str) -> tuple[bytes, bool]:
     """Stream a log file with Kerberos re-auth, size-limited to 10 MB.
 
@@ -308,22 +541,12 @@ async def stream_log(a: AppContext, url: str) -> tuple[bytes, bool]:
         httpx.HTTPStatusError: on non-404 HTTP errors
         FileNotFoundError: when the log file returns 404
     """
-    try:
-        resp, truncated = await _stream_response(a, url, max_bytes=_MAX_LOG_BYTES)
-    except httpx.DecodingError:
-        log.info("DecodingError streaming %s, retrying without compression", url)
-        try:
-            resp, truncated = await _stream_response(
-                a, url, max_bytes=_MAX_LOG_BYTES, headers={"Accept-Encoding": "identity"}
-            )
-        except httpx.DecodingError:
-            log.warning("DecodingError persists after identity retry for %s", url)
-            raise
-    if resp.status_code == 404:
+    result = await _stream_response(a, url, max_bytes=_MAX_LOG_BYTES)
+    if result.status_code == 404:
         raise FileNotFoundError(url)
-    if resp.status_code >= 400:
-        resp.raise_for_status()
-    return resp.content, truncated
+    if result.status_code >= 400:
+        result.as_response().raise_for_status()
+    return result.content, result.truncated
 
 
 def error(msg: str) -> str:
@@ -398,6 +621,8 @@ def is_ssl_error(exc: httpx.ConnectError) -> bool:
     The chain is: httpx.ConnectError -> httpcore.ConnectError -> ssl.SSLError.
     """
     cause = exc.__cause__
+    if isinstance(cause, ssl.SSLError):
+        return True
     if cause is None:
         return False
     inner = getattr(cause, "__context__", None) or getattr(cause, "__cause__", None)

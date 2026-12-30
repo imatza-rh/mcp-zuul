@@ -3,8 +3,9 @@
 import os
 import re
 import ssl
+from functools import partial
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import httpx
 import pytest
@@ -287,23 +288,14 @@ class TestVersionFallback:
 
     def test_version_fallback_on_missing_package(self):
         """PackageNotFoundError falls back to 0.0.0-dev."""
-        import importlib
         from importlib.metadata import PackageNotFoundError
 
-        original = importlib.metadata.version
+        from mcp_zuul.server import _package_version
 
-        def _raise(name):
-            raise PackageNotFoundError(name)
-
-        import mcp_zuul.server as srv
-
-        importlib.metadata.version = _raise
-        try:
-            importlib.reload(srv)
-            assert srv._version == "0.0.0-dev"
-        finally:
-            importlib.metadata.version = original
-            importlib.reload(srv)
+        # Reloading the module would replace the server that owns registered tools.
+        with patch("mcp_zuul.server.version", side_effect=PackageNotFoundError) as lookup:
+            assert _package_version() == "0.0.0-dev"
+        lookup.assert_called_once_with("mcp-zuul")
 
 
 class TestLifespanContext:
@@ -329,6 +321,50 @@ class TestLifespanContext:
                 assert ctx.log_client is not None
                 assert ctx.config.base_url == "https://zuul.example.com"
                 assert ctx.grep_executor is not None
+
+    @pytest.mark.parametrize("client_name", ["client", "log_client"])
+    async def test_cookie_expiry_respects_domain_across_redirects(self, client_name):
+        from mcp_zuul.server import lifespan, mcp
+
+        issuer = "https://zuul.example.test"
+        expiry = "session=; Domain=example.test; Path=/; Max-Age=0"
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/redirect":
+                return httpx.Response(302, headers={"Location": "https://logs.other.test/expiry"})
+            if request.url.host == "logs.other.test":
+                assert "cookie" not in request.headers
+                return httpx.Response(
+                    200, headers=[("Set-Cookie", expiry), ("Set-Cookie", "log=ok; Path=/")]
+                )
+            if request.url.path == "/expiry":
+                return httpx.Response(200, headers={"Set-Cookie": expiry})
+            cookie = f"session={request.url.path[1:]}; Domain=example.test; Path=/"
+            return httpx.Response(200, headers={"Set-Cookie": cookie})
+
+        offline = partial(httpx.AsyncClient, transport=httpx.MockTransport(respond))
+        with (
+            patch.dict(os.environ, {"ZUUL_URL": issuer, "ZUUL_READ_ONLY": "false"}, clear=True),
+            patch("mcp_zuul.server.httpx.AsyncClient", offline),
+        ):
+            async with lifespan(mcp) as ctx:
+                assert ctx.client.cookies.jar is not ctx.log_client.cookies.jar
+                client = getattr(ctx, client_name)
+                await client.get(f"{issuer}/first")
+                await client.get(f"{issuer}/redirect")
+                assert client.cookies["session"] == "first"
+                assert client.cookies["log"] == "ok"
+
+                await client.get(f"{issuer}/renewed")
+                assert client.cookies["session"] == "renewed"
+                await client.get("https://sso.example.test/expiry")
+                assert "session" not in client.cookies
+
+                client.cookies.delete("log", domain="logs.other.test", path="/")
+                assert not client.cookies
+                await client.get(f"{issuer}/last")
+                client.cookies.clear()
+                assert not client.cookies
 
     async def test_bearer_auth_configured(self):
         """When ZUUL_AUTH_TOKEN is set, client uses _BearerAuth."""
@@ -370,7 +406,7 @@ class TestLifespanContext:
 
 
 class TestKerberosRetry:
-    """Test Kerberos auth retry with backoff at startup."""
+    """Test initial Kerberos auth with bounded backoff on first use."""
 
     @pytest.fixture
     def _kerb_env(self):
@@ -402,18 +438,18 @@ class TestKerberosRetry:
                 raise httpx.ConnectError("Connection refused")
 
         with (
-            patch("mcp_zuul.server.kerberos_auth", side_effect=mock_kerberos),
+            patch("mcp_zuul.helpers.kerberos_auth", side_effect=mock_kerberos),
             patch("mcp_zuul.server._remove_tool", return_value=True),
-            patch("mcp_zuul.server.asyncio.sleep", return_value=None) as mock_sleep,
+            patch("mcp_zuul.helpers._login_sleep", return_value=None) as mock_sleep,
         ):
-            async with lifespan(mcp):
-                pass
+            async with lifespan(mcp) as app:
+                await app.ensure_authenticated()
 
         assert call_count == 2
-        mock_sleep.assert_called_once_with(5)
+        mock_sleep.assert_awaited_once_with(0.5)
 
-    async def test_retries_on_runtime_error(self, _kerb_env):
-        """RuntimeError (e.g. expired ticket) retries and succeeds."""
+    async def test_retries_on_temporary_bad_gateway(self, _kerb_env):
+        """A gateway failure can recover from a fresh sign-in."""
         from mcp_zuul.server import lifespan, mcp
 
         call_count = 0
@@ -422,39 +458,41 @@ class TestKerberosRetry:
             nonlocal call_count
             call_count += 1
             if call_count == 1:
-                raise RuntimeError("Kerberos auth: expected 401, got 502")
+                from mcp_zuul.auth import TransientAuthError
+
+                raise TransientAuthError("Kerberos auth: expected 401, got 502")
 
         with (
-            patch("mcp_zuul.server.kerberos_auth", side_effect=mock_kerberos),
+            patch("mcp_zuul.helpers.kerberos_auth", side_effect=mock_kerberos),
             patch("mcp_zuul.server._remove_tool", return_value=True),
-            patch("mcp_zuul.server.asyncio.sleep", return_value=None) as mock_sleep,
+            patch("mcp_zuul.helpers._login_sleep", return_value=None) as mock_sleep,
         ):
-            async with lifespan(mcp):
-                pass
+            async with lifespan(mcp) as app:
+                await app.ensure_authenticated()
 
         assert call_count == 2
-        mock_sleep.assert_called_once_with(5)
+        mock_sleep.assert_awaited_once_with(0.5)
 
     async def test_raises_after_max_retries(self, _kerb_env):
         """Raises after 3 consecutive failures."""
         from mcp_zuul.server import lifespan, mcp
 
         async def always_fail(client, base_url):
-            raise httpx.ConnectError("Connection refused")
+            raise httpx.ConnectError("Connection refused at callback?code=private")
 
         with (
-            patch("mcp_zuul.server.kerberos_auth", side_effect=always_fail),
+            patch("mcp_zuul.helpers.kerberos_auth", side_effect=always_fail) as auth,
             patch("mcp_zuul.server._remove_tool", return_value=True),
-            patch("mcp_zuul.server.asyncio.sleep", return_value=None) as mock_sleep,
-            pytest.raises(httpx.ConnectError, match="Connection refused"),
+            patch("mcp_zuul.helpers._login_sleep", return_value=None) as mock_sleep,
+            pytest.raises(ValueError, match="Kerberos authentication unavailable") as caught,
         ):
-            async with lifespan(mcp):
-                pass
+            async with lifespan(mcp) as app:
+                await app.ensure_authenticated()
 
-        # 3 attempts = 2 sleeps (5s after attempt 1, 10s after attempt 2)
-        assert mock_sleep.call_count == 2
-        mock_sleep.assert_any_call(5)
-        mock_sleep.assert_any_call(10)
+        assert "private" not in str(caught.value)
+        # Three attempts share the first request deadline.
+        assert auth.await_count == 3
+        assert mock_sleep.await_args_list == [call(0.5), call(1.0)]
 
     async def test_ssl_error_not_retried(self, _kerb_env):
         """SSL errors are not retried — they raise immediately."""
@@ -467,9 +505,12 @@ class TestKerberosRetry:
         connect_err.__cause__ = inner
 
         with (
-            patch("mcp_zuul.server.kerberos_auth", side_effect=connect_err),
+            patch("mcp_zuul.helpers.kerberos_auth", side_effect=connect_err) as auth,
+            patch("mcp_zuul.helpers._login_sleep") as mock_sleep,
             patch("mcp_zuul.server._remove_tool", return_value=True),
-            pytest.raises(RuntimeError, match="SSL certificate"),
+            pytest.raises(ValueError, match="SSL certificate"),
         ):
-            async with lifespan(mcp):
-                pass
+            async with lifespan(mcp) as app:
+                await app.ensure_authenticated()
+        auth.assert_awaited_once()
+        mock_sleep.assert_not_awaited()

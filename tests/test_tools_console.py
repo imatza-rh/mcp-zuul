@@ -2,9 +2,13 @@
 
 import asyncio
 import json
+import secrets
 import ssl
 from collections.abc import AsyncIterator, Sequence
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+import pytest
 
 
 class _FakeClose:
@@ -731,7 +735,9 @@ class TestStreamBuildConsoleKerberos:
         """Session cookies from httpx client are sent as additional_headers."""
         from mcp_zuul.tools._console import stream_build_console
 
-        mock_ctx.request_context.lifespan_context.client.cookies.set("_sso_session", "kerb-tok-123")
+        mock_ctx.request_context.lifespan_context.client.cookies.set(
+            "_sso_session", "kerb-tok-123", domain="zuul.example.com"
+        )
         ws = _make_ws(["output\n"])
         mod = _mock_ws_module(connect_rv=ws)
 
@@ -778,7 +784,7 @@ class TestStreamBuildConsoleKerberos:
 
         with (
             patch("mcp_zuul.tools._console._import_websockets", return_value=mod),
-            patch("mcp_zuul.tools._console.kerberos_auth", new_callable=AsyncMock) as mock_kerb,
+            patch("mcp_zuul.helpers.kerberos_auth", new_callable=AsyncMock) as mock_kerb,
         ):
             result = json.loads(
                 await stream_build_console(mock_ctx, uuid="abc123", tenant="test-tenant", timeout=3)
@@ -808,7 +814,7 @@ class TestStreamBuildConsoleKerberos:
 
         with (
             patch("mcp_zuul.tools._console._import_websockets", return_value=mod),
-            patch("mcp_zuul.tools._console.kerberos_auth", new_callable=AsyncMock),
+            patch("mcp_zuul.helpers.kerberos_auth", new_callable=AsyncMock),
         ):
             result = json.loads(
                 await stream_build_console(mock_ctx, uuid="abc123", tenant="test-tenant", timeout=3)
@@ -832,7 +838,7 @@ class TestStreamBuildConsoleKerberos:
 
         with (
             patch("mcp_zuul.tools._console._import_websockets", return_value=mod),
-            patch("mcp_zuul.tools._console.kerberos_auth", new_callable=AsyncMock) as mock_kerb,
+            patch("mcp_zuul.helpers.kerberos_auth", new_callable=AsyncMock) as mock_kerb,
         ):
             result = json.loads(
                 await stream_build_console(mock_ctx, uuid="abc123", tenant="test-tenant", timeout=3)
@@ -848,8 +854,8 @@ class TestStreamBuildConsoleKerberos:
         from mcp_zuul.tools._console import stream_build_console
 
         cookies = mock_ctx.request_context.lifespan_context.client.cookies
-        cookies.set("session", "abc")
-        cookies.set("csrf", "xyz")
+        cookies.set("session", "abc", domain="zuul.example.com")
+        cookies.set("csrf", "xyz", domain="zuul.example.com")
         ws = _make_ws(["output\n"])
         mod = _mock_ws_module(connect_rv=ws)
 
@@ -879,7 +885,7 @@ class TestStreamBuildConsoleKerberos:
 
         with (
             patch("mcp_zuul.tools._console._import_websockets", return_value=mod),
-            patch("mcp_zuul.tools._console.kerberos_auth", new_callable=AsyncMock),
+            patch("mcp_zuul.helpers.kerberos_auth", new_callable=AsyncMock),
         ):
             result = json.loads(
                 await stream_build_console(mock_ctx, uuid="abc123", tenant="test-tenant", timeout=3)
@@ -920,7 +926,7 @@ class TestStreamBuildConsoleKerberos:
 
         with (
             patch("mcp_zuul.tools._console._import_websockets", return_value=mod),
-            patch("mcp_zuul.tools._console.kerberos_auth", new_callable=AsyncMock),
+            patch("mcp_zuul.helpers.kerberos_auth", new_callable=AsyncMock),
         ):
             result = json.loads(
                 await stream_build_console(mock_ctx, uuid="abc123", tenant="test-tenant", timeout=3)
@@ -984,3 +990,163 @@ async def test_console_counts_split_utf8_characters_once(mock_ctx):
     assert result["console"] == "a" * 4095 + "€\npartial \ufffd"
     assert result["total_lines_received"] == 2
     assert "truncated_lines" not in result
+
+
+def _set_cookie(client, origin, value):
+    client.cookies.extract_cookies(
+        httpx.Response(200, headers={"set-cookie": value}, request=httpx.Request("GET", origin))
+    )
+
+
+@pytest.mark.parametrize("secure", [True, False])
+async def test_console_cookie_scope(mock_ctx, secure):
+    """Use the exact upgrade URL, including the configured prefix and tenant."""
+    from mcp_zuul.tools._console import stream_build_console
+
+    a = mock_ctx.request_context.lifespan_context
+    scheme = "https" if secure else "http"
+    a.config.base_url = f"{scheme}://zuul.example.com:9443/zuul"
+    _set_cookie(a.client, "https://example.com", "parent=private; Path=/")
+    _set_cookie(a.client, "https://sso.example.com", "sso=private; Path=/")
+    _set_cookie(a.client, "https://example.com", "shared=yes; Domain=example.com; Path=/")
+    _set_cookie(a.client, a.config.base_url, "secure=yes; Secure; Path=/zuul")
+    _set_cookie(a.client, a.config.base_url, "tenant=private; Path=/zuul/api/tenant/test")
+    _set_cookie(a.client, a.config.base_url, "here=yes; Path=/zuul/api/tenant/test-tenant")
+    a.client.cookies.set("global", "private")
+    a.client.cookies.set("stale", "private", domain="zuul.example.com")
+    next(c for c in a.client.cookies.jar if c.name == "stale").expires = 1
+    mod = _mock_ws_module(connect_rv=_make_ws(["ok\n"]))
+    with patch("mcp_zuul.tools._console._import_websockets", return_value=mod):
+        await stream_build_console(mock_ctx, uuid="abc123")
+
+    url = mod.connect.call_args.args[0]
+    assert (
+        url
+        == f"{'wss' if secure else 'ws'}://zuul.example.com:9443/zuul/api/tenant/test-tenant/console-stream"
+    )
+    expected = "here=yes; secure=yes; shared=yes" if secure else "here=yes; shared=yes"
+    assert mod.connect.call_args.kwargs["additional_headers"] == {"Cookie": expected}
+    # The shared HTTP session must retain its own cookies and policy.
+    assert a.client.cookies["sso"] == "private"
+
+
+async def test_failed_console_refresh_clears_partial_login(mock_ctx, caplog):
+    from mcp_zuul.tools._console import stream_build_console
+
+    app = mock_ctx.request_context.lifespan_context
+    app.config.use_kerberos = True
+    mod = _mock_ws_module()
+    rejected = mod.InvalidStatus()
+    rejected.response = MagicMock(status_code=401)
+    mod.connect.side_effect = rejected
+
+    async def refresh(client, url):
+        _set_cookie(client, url, "sid=partial; Path=/api")
+        client.headers["Authorization"] = "unverified"
+        raise RuntimeError("private-callback")
+
+    with (
+        patch("mcp_zuul.tools._console._import_websockets", return_value=mod),
+        patch("mcp_zuul.helpers.kerberos_auth", refresh),
+    ):
+        result = await stream_build_console(mock_ctx, uuid="abc123")
+    assert "Kerberos" in result and "private-callback" not in result + caplog.text
+    assert not app.client.cookies and "authorization" not in app.client.headers
+    assert mod.connect.call_count == 1
+
+
+async def test_console_cookie_order_and_refresh(mock_ctx):
+    """Keep eligible duplicate names in path order and reselect on the next attempt."""
+    from mcp_zuul.tools._console import stream_build_console
+
+    a = mock_ctx.request_context.lifespan_context
+    a.config.use_kerberos = True
+    _set_cookie(a.client, a.config.base_url, "sid=root; Path=/")
+    _set_cookie(a.client, a.config.base_url, "sid=old; Path=/api/tenant")
+    mod = _mock_ws_module()
+    rejected = mod.InvalidStatus()
+    rejected.response = MagicMock(status_code=401)
+    mod.connect.side_effect = [rejected, _make_ws(["ok\n"])]
+
+    async def refresh(client, url):
+        client.cookies.clear()
+        _set_cookie(client, url, "sid=new; Path=/api")
+        _set_cookie(client, "https://login.example.com", "sid=private; Path=/")
+
+    with (
+        patch("mcp_zuul.tools._console._import_websockets", return_value=mod),
+        patch("mcp_zuul.helpers.kerberos_auth", refresh),
+    ):
+        result = json.loads(await stream_build_console(mock_ctx, uuid="abc123"))
+
+    assert result["console"] == "ok"
+    assert [c.kwargs["additional_headers"] for c in mod.connect.call_args_list] == [
+        {"Cookie": "sid=old; sid=root"},
+        {"Cookie": "sid=new"},
+    ]
+
+
+@pytest.mark.parametrize("location", ["/elsewhere", "wss://login.example.com/other"])
+async def test_console_upgrade_never_follows_redirects(mock_ctx, monkeypatch, location):
+    """Exercise the installed websockets redirect loop with a stub TCP connection."""
+    websockets = pytest.importorskip("websockets")
+    from websockets.datastructures import Headers
+    from websockets.http11 import Response
+
+    from mcp_zuul.tools._console import stream_build_console
+
+    monkeypatch.setenv("no_proxy", "*")
+    a = mock_ctx.request_context.lifespan_context
+    _set_cookie(a.client, a.config.base_url, "sid=local; Path=/api")
+    a.config.auth_token = secrets.token_urlsafe(16)
+    response = Response(302, "Found", Headers({"Location": location}))
+    ws = MagicMock()
+    ws.handshake = AsyncMock(side_effect=websockets.InvalidStatus(response))
+    create = AsyncMock(side_effect=[(ws.transport, ws), AssertionError("followed redirect")])
+    with patch.object(asyncio.get_running_loop(), "create_connection", create):
+        result = json.loads(await stream_build_console(mock_ctx, uuid="abc123"))
+
+    assert create.await_count == 1
+    ws.send.assert_not_called()
+    assert result == {"error": "WebSocket connection failed: HTTP 302"}
+
+
+@pytest.mark.parametrize(
+    "base",
+    [
+        "https://name:private@zuul.example.com",
+        "https://zuul.example.com/?key=private",
+        "https://zuul.example.com/#private",
+        "https://zuul.example.com:private",
+    ],
+)
+async def test_console_invalid_upgrade_base(mock_ctx, base):
+    from mcp_zuul.tools._console import stream_build_console
+
+    mock_ctx.request_context.lifespan_context.config.base_url = base
+    mod = _mock_ws_module(connect_rv=_make_ws(["ok\n"]))
+    with patch("mcp_zuul.tools._console._import_websockets", return_value=mod):
+        result = json.loads(await stream_build_console(mock_ctx, uuid="abc123"))
+    assert "error" in result and "private" not in result["error"]
+    mod.connect.assert_not_called()
+
+
+@pytest.mark.parametrize("tenant", [".", "test/admin", "test\\admin"])
+async def test_console_tenant_must_be_one_path_segment(mock_ctx, tenant):
+    from mcp_zuul.tools._console import stream_build_console
+
+    mod = _mock_ws_module(connect_rv=_make_ws(["ok\n"]))
+    with patch("mcp_zuul.tools._console._import_websockets", return_value=mod):
+        result = json.loads(await stream_build_console(mock_ctx, uuid="abc123", tenant=tenant))
+    assert "error" in result
+    mod.connect.assert_not_called()
+
+
+async def test_console_rejects_connector_without_redirect_control(mock_ctx):
+    from mcp_zuul.tools._console import stream_build_console
+
+    connector = MagicMock(spec=object)
+    mod = _mock_ws_module(connect_rv=connector)
+    with patch("mcp_zuul.tools._console._import_websockets", return_value=mod):
+        result = json.loads(await stream_build_console(mock_ctx, uuid="abc123"))
+    assert result == {"error": "WebSocket client cannot disable redirects"}

@@ -13,8 +13,9 @@ from mcp.server.mcpserver import Context
 
 from ..errors import handle_errors
 from ..helpers import AppContext, api, app, clean, error, fetch_log_url, safepath
+from ..log_work import JUNIT, check_cancelled, reserve, run_log_worker
 from ..server import mcp
-from ._common import _READ_ONLY, _no_log_url_error, _resolve
+from ._common import _READ_ONLY, _no_log_url_error, _resolve, log_request
 from ._diagnosis import _gather_diagnosis
 
 _MAX_XML_FILES = 10
@@ -28,9 +29,12 @@ def _find_test_xmls(tree: list, path: str = "") -> Iterator[str]:
         raise ValueError("Expected a list of manifest entries")
     for item in tree:
         name = item["name"]
+        is_xml = name.endswith(".xml")
+        if not is_xml and "children" not in item:
+            continue
         full = f"{path}/{name}" if path else name
         if (
-            name.endswith(".xml")
+            is_xml
             and "test" in full.lower()
             and "must-gather" not in full
             and "crd" not in full.lower()
@@ -71,13 +75,17 @@ def _parse_junit_xml(content: str | bytes, file_path: str) -> dict | None:
     total_time = 0.0
 
     for suite in suites:
-        for tc in suite.iter("testcase"):
-            skip_el = tc.find("skipped")
-            fail_el = tc.find("failure")
-            err_el = tc.find("error")
-            if skip_el is not None:
+        for index, tc in enumerate(suite.iter("testcase")):
+            if index % 256 == 0:
+                check_cancelled()
+            if len(tc) == 0:
+                all_passed += 1
+                continue
+            if tc.find("skipped") is not None:
                 all_skipped += 1
                 continue
+            fail_el = tc.find("failure")
+            err_el = tc.find("error")
             if fail_el is not None:
                 all_failed += 1
                 detail = fail_el
@@ -173,7 +181,7 @@ async def _load_test_results(a: AppContext, base: str, *, fallback: bool = False
                 ):
                     return None, True
                 # Parse inside the semaphore. No raw XML retained by gather.
-                suite = await asyncio.to_thread(_parse_junit_xml, response.content, path)
+                suite = await run_log_worker(_parse_junit_xml, response.content, path)
                 return suite, suite is None
             except (httpx.HTTPError, httpx.InvalidURL, ValueError, LookupError):
                 return None, True
@@ -182,6 +190,8 @@ async def _load_test_results(a: AppContext, base: str, *, fallback: bool = False
     partial = partial or any(skipped for _, skipped in reports)
     suites = [suite for suite, _ in reports if suite is not None]
     if not suites:
+        if probing and partial:
+            return {"status": "partial", "error": "Could not retrieve complete JUnit test results."}
         return {"status": "partial" if partial else "no_tests"}
     totals = {
         key: sum(suite[key] for suite in suites)
@@ -198,6 +208,7 @@ async def _load_test_results(a: AppContext, base: str, *, fallback: bool = False
 
 @mcp.tool(title="Test Results", annotations=_READ_ONLY)
 @handle_errors
+@log_request
 async def get_build_test_results(
     ctx: Context,
     uuid: str = "",
@@ -223,6 +234,7 @@ async def get_build_test_results(
     if not log_url:
         return _no_log_url_error(build, uuid)
 
+    await reserve(JUNIT)
     result = await _load_test_results(app(ctx), log_url.rstrip("/"), fallback=True)
     if result["status"] == "no_tests":
         return error(
@@ -230,7 +242,7 @@ async def get_build_test_results(
             "if tests ran and where results are stored."
         )
     if "test_suites" not in result:
-        result["error"] = "Found XML files but none contained valid JUnit test results."
+        result.setdefault("error", "Found XML files but none contained valid JUnit test results.")
         return json.dumps(result)
 
     result.update(job=build.get("job_name", ""), result=build.get("result", ""))
