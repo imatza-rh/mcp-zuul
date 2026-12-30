@@ -15,6 +15,7 @@ from ..errors import handle_errors
 from ..helpers import AppContext, api, app, clean, error, fetch_log_url, safepath
 from ..server import mcp
 from ._common import _READ_ONLY, _no_log_url_error, _resolve
+from ._diagnosis import _gather_diagnosis
 
 _MAX_XML_FILES = 10
 _MAX_FAILURES = 50
@@ -177,7 +178,7 @@ async def _load_test_results(a: AppContext, base: str, *, fallback: bool = False
             except (httpx.HTTPError, httpx.InvalidURL, ValueError, LookupError):
                 return None, True
 
-    reports = await asyncio.gather(*(fetch_suite(p) for p in paths))
+    reports = await _gather_diagnosis(*(fetch_suite(p) for p in paths))
     partial = partial or any(skipped for _, skipped in reports)
     suites = [suite for suite, _ in reports if suite is not None]
     if not suites:

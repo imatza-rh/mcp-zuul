@@ -31,6 +31,7 @@ from ._common import (
     _no_log_url_error,
     _resolve,
 )
+from ._diagnosis import _gather_diagnosis
 
 # Matches repo-relative file paths like roles/deploy_loki/README.md
 # Requires: at least one dir/ component, a filename with extension.
@@ -456,7 +457,7 @@ async def diagnose_build(
     coros: list = [_fetch_job_output(ctx, log_url), _diagnostic_log(ctx, log_url)]
     if not brief:
         coros.append(_check_fetch_output_log())
-    results = await asyncio.gather(*coros)
+    results = await _gather_diagnosis(*coros)
     (playbooks, failed_tasks, _json_ok) = results[0]
     log_text, log_context, log_truncated = results[1]
     has_fetch_log = results[2] if len(results) > 2 else False
@@ -631,7 +632,7 @@ async def batch_diagnose(
             except Exception as exc:
                 return {"uuid": uuid, "error": str(exc)}
 
-    results = await asyncio.gather(*[_diagnose_one(u) for u in uuids])
+    results = await _gather_diagnosis(*(_diagnose_one(u) for u in uuids))
     builds = list(results)
 
     summary: dict[str, int] = {}
@@ -696,7 +697,7 @@ async def diagnose_and_test(
         (playbooks, failed_tasks, _json_ok),
         test_data,
         (_, log_context, log_truncated),
-    ) = await asyncio.gather(
+    ) = await _gather_diagnosis(
         _fetch_job_output(ctx, log_url),
         _fetch_tests(),
         _diagnostic_log(ctx, log_url),
