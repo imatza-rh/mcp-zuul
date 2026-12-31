@@ -233,6 +233,7 @@ class _ReadRetry:
         headers: dict[str, str] | None = None,
         timeout: httpx.Timeout | None = None,
         follow_redirects: bool,
+        retry_disconnect: bool = True,
     ) -> AsyncIterator[httpx.Response]:
         """Retry only a disconnect while awaiting the original GET's headers."""
         while True:
@@ -254,7 +255,8 @@ class _ReadRetry:
                 # HTTPX exposes no dedicated exception for httpcore's pre-response EOF.
                 # A redirect creates a new request. Never replay the redirect chain.
                 if (
-                    str(exc) != "Server disconnected without sending a response."
+                    not retry_disconnect
+                    or str(exc) != "Server disconnected without sending a response."
                     or exc.request is not request
                     or not self.claim()
                 ):
@@ -392,13 +394,84 @@ _MAX_FETCH_BYTES = 20 * 1024 * 1024  # 20 MB (for JSON log files)
 _STREAM_DEADLINE_SECS = 300  # 5 minutes total streaming deadline
 
 
+def _origin(url: httpx.URL) -> tuple[str, str, int | None]:
+    # HTTPX can retain an explicit default port when the input scheme has mixed case.
+    port = url.port
+    if port is None:
+        port = {"http": 80, "https": 443}.get(url.scheme)
+    return url.scheme, url.host, port
+
+
 def pick_client(a: AppContext, url: str | httpx.URL) -> httpx.AsyncClient:
     """Use authenticated requests only for the configured API origin."""
     api = httpx.URL(a.config.base_url)
     target = httpx.URL(url) if isinstance(url, str) else url
-    if (api.scheme, api.host, api.port) == (target.scheme, target.host, target.port):
+    if _origin(api) == _origin(target):
         return a.client
     return a.log_client
+
+
+async def _drain_log_redirect(response: httpx.Response, retry: _ReadRetry) -> None:
+    """Finish small HTTP/1.1 responses so the pool can reuse the connection."""
+    length = response.headers.get("content-length", "")
+    if (
+        response.is_stream_consumed
+        or response.http_version != "HTTP/1.1"
+        or "transfer-encoding" in response.headers
+        or not re.fullmatch(r"[0-9]{1,4}", length)
+        or int(length) > 4096
+    ):
+        return
+    # Never decompress an intermediate body. Even an empty response needs
+    # to reach the end of the HTTP/1.1 message before connection reuse.
+    remaining = int(length)
+    async for chunk in response.aiter_raw():
+        retry.check_deadline()
+        remaining -= len(chunk)
+        if remaining < 0:
+            break
+
+
+@asynccontextmanager
+async def _open_log(
+    retry: _ReadRetry,
+    client: httpx.AsyncClient,
+    target: httpx.URL,
+    headers: dict[str, str] | None,
+    timeout: httpx.Timeout,
+) -> AsyncIterator[tuple[httpx.Response, bool]]:
+    """Follow log redirects without carrying the API session across origins."""
+    limit = client.max_redirects
+    redirects = 0
+    while True:
+        async with retry.open(
+            client,
+            target,
+            headers=headers,
+            timeout=timeout,
+            follow_redirects=False,
+            retry_disconnect=redirects == 0,
+        ) as response:
+            if response.next_request is None:
+                yield response, client is retry.app.client
+                return
+            if redirects >= limit:
+                raise httpx.TooManyRedirects(
+                    "Exceeded maximum allowed redirects.", request=response.request
+                )
+            # HTTPX resolved Location, but its prepared request can carry cookies
+            # across ports or subdomains. Rebuild from the URL with the selected
+            # client. Once the chain leaves the API, never reattach its session.
+            target = response.next_request.url
+            # Rebuilding a URL with userinfo would synthesize new Basic credentials.
+            if target.scheme not in ("http", "https") or not target.host or target.userinfo:
+                raise httpx.UnsupportedProtocol(
+                    "Invalid log redirect URL", request=response.request
+                )
+            await _drain_log_redirect(response, retry)
+            if client is retry.app.client:
+                client = pick_client(retry.app, target)
+            redirects += 1
 
 
 @dataclass(slots=True, repr=False)
@@ -410,6 +483,7 @@ class _LogRead:
     request: httpx.Request
     content: bytes
     truncated: bool
+    api_origin: bool
 
     def as_response(self) -> httpx.Response:
         # aiter_bytes() decoded the content. Preserve duplicate headers and
@@ -455,9 +529,7 @@ async def _stream_response(
             connect=30.0, read=_STREAM_DEADLINE_SECS, write=30.0, pool=30.0
         )
         started = _time.perf_counter()
-        async with retry.open(
-            http, target, follow_redirects=True, headers=headers, timeout=stream_timeout
-        ) as resp:
+        async with _open_log(retry, http, target, headers, stream_timeout) as (resp, api_origin):
             received = _time.perf_counter()
             status = resp.status_code
             hdrs = resp.headers
@@ -483,7 +555,7 @@ async def _stream_response(
                 "small" if size < 65536 else "medium" if size < 1048576 else "large",
                 truncated,
             )
-        return _LogRead(status, hdrs, req, b"".join(chunks), truncated)
+        return _LogRead(status, hdrs, req, b"".join(chunks), truncated, api_origin)
 
     # Permit one auth refresh and one identity fallback across all attempts.
     refreshed = False
@@ -501,7 +573,7 @@ async def _stream_response(
         if (
             result.status_code != 401
             or not a.config.use_kerberos
-            or http is not a.client
+            or not result.api_origin
             or refreshed
         ):
             return result
