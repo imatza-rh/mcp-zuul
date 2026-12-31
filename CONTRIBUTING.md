@@ -42,6 +42,21 @@ disabled. The weekly run raises the deterministic property test budget from
 80 to 400 examples per property. See [the security policy](SECURITY.md)
 for required regression tests and CodeQL thresholds.
 
+The [fuzz workflow](.github/workflows/fuzz.yml) runs 5,000 seeded inputs
+on pull requests and pushes to `main`. Weekly and manual runs use a
+120-second budget. To reproduce the short run in a clean Linux x86-64
+checkout, use the pinned CPython 3.12 Atheris wheel.
+
+```bash
+uv sync --locked --no-editable --no-default-groups --python 3.12
+uv pip install --only-binary=:all: --require-hashes --no-deps -r requirements-fuzz.txt
+.venv/bin/python -I scripts/fuzz_targets.py -seed=47 -runs=5000 -rss_limit_mb=2048
+```
+
+The driver checks for branch probes in both target modules before fuzzing
+and compares log lines and counts against `str.splitlines()`. When updating
+Atheris, verify the probe check against the new wheel.
+
 Additional local checks require separate tools.
 
 - Run `make workflows` with Go and ShellCheck for workflow and shell lint.
