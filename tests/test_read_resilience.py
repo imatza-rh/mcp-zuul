@@ -619,17 +619,61 @@ async def test_stream_error_preserves_bounded_decoded_body(mock_ctx, monkeypatch
     assert response.headers["content-length"] == "4"
 
 
-@pytest.mark.parametrize("origin", ["http://zuul.example.com", "https://zuul.example.com:8443"])
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "http://zuul.example.com",
+        "http://zuul.example.com:443",
+        "https://zuul.example.com:0",
+        "https://zuul.example.com:8443",
+        "https://logs.example.com:443",
+        "https://logs.zuul.example.com",
+    ],
+)
 @respx.mock
 async def test_log_auth_client_is_scoped_to_origin(mock_ctx, origin):
     a = helpers.app(mock_ctx)
     a.client.headers["Authorization"] = "Bearer private"
+    a.client.cookies.set("session", "scoped", domain="zuul.example.com")
     route = respx.get(f"{origin}/log").respond(content=b"ok")
     assert await helpers.stream_log(a, f"{origin}/log") == (b"ok", False)
     assert "authorization" not in route.calls[0].request.headers
+    assert "cookie" not in route.calls[0].request.headers
     assert helpers.pick_client(a, "https://ZUUL.EXAMPLE.COM:443/log") is a.client
     a.config.base_url = "https://zuul.example.com:443"
     assert helpers.pick_client(a, httpx.URL("https://zuul.example.com/log")) is a.client
+
+
+@pytest.mark.parametrize(
+    ("base", "target"),
+    [
+        ("https://zuul.example.com", "HTTPS://ZUUL.EXAMPLE.COM:443"),
+        ("HtTpS://zuul.example.com:443", "https://zuul.example.com"),
+        ("http://zuul.example.com", "HTTP://zuul.example.com:80"),
+    ],
+)
+@respx.mock
+async def test_log_default_port_preserves_session_on_refresh(mock_ctx, monkeypatch, base, target):
+    a = helpers.app(mock_ctx)
+    a.config.base_url = base
+    a.config.use_kerberos = True
+    a.client.headers["Authorization"] = "Bearer private"
+    a.client.cookies.set("session", "before", domain="zuul.example.com")
+
+    async def refresh(client, base_url):
+        assert client is a.client and base_url == base
+        client.cookies.set("session", "after", domain="zuul.example.com")
+
+    monkeypatch.setattr(helpers, "kerberos_auth", refresh)
+    route = respx.get().mock(side_effect=[httpx.Response(401), httpx.Response(200, content=b"ok")])
+    assert await helpers.stream_log(a, f"{target}/log") == (b"ok", False)
+    assert [call.request.headers["cookie"] for call in route.calls] == [
+        "session=before",
+        "session=after",
+    ]
+    assert all(call.request.headers["authorization"] == "Bearer private" for call in route.calls)
+    expected_host = httpx.URL(target).netloc.decode()
+    assert all(call.request.headers["host"] == expected_host for call in route.calls)
 
 
 @pytest.mark.parametrize("kind", ["fetch", "stream"])
@@ -673,3 +717,157 @@ async def test_status_retry_cannot_repeat_kerberos_refresh(mock_ctx, monkeypatch
     assert exc.value.response.status_code == 401
     auth.assert_awaited_once()
     assert route.call_count == 3
+
+
+@pytest.mark.parametrize(
+    "external",
+    ["https://logs.zuul.example.com", "https://zuul.example.com:8443"],
+)
+@respx.mock
+async def test_log_redirect_leaves_api_session_at_origin(mock_ctx, external):
+    a = helpers.app(mock_ctx)
+    a.client.headers["Authorization"] = "Bearer private"
+    # Exercise real host-only cookie parsing, including rotation on the first hop.
+    route = respx.get().mock(
+        side_effect=[
+            httpx.Response(200, headers={"Set-Cookie": "session=first; Secure; Path=/"}),
+            httpx.Response(
+                302, headers={"Location": "/next", "Set-Cookie": "session=new; Secure; Path=/"}
+            ),
+            httpx.Response(307, headers={"Location": f"{external}/file"}),
+            httpx.Response(
+                302,
+                headers={
+                    "Location": f"{a.config.base_url}/final",
+                    "Set-Cookie": "download=ok; Secure; Path=/",
+                },
+            ),
+            httpx.Response(200, content=b"ok"),
+        ]
+    )
+    await a.client.get("/login")
+    assert await helpers.stream_log(a, "HTTPS://ZUUL.EXAMPLE.COM:443/log") == (b"ok", False)
+    _, start, same, other, back = [call.request for call in route.calls]
+    assert start.headers["cookie"] == "session=first"
+    assert same.headers["cookie"] == "session=new"
+    assert start.headers["authorization"] == same.headers["authorization"] == "Bearer private"
+    assert other.url == httpx.URL(f"{external}/file")
+    assert back.url == httpx.URL(f"{a.config.base_url}/final")
+    for request in (other, back):
+        assert "authorization" not in request.headers
+        assert "session=" not in request.headers.get("cookie", "")
+    assert "download" not in a.client.cookies
+    assert a.log_client.cookies["download"] == "ok"
+
+
+@respx.mock
+async def test_log_redirect_external_challenge_does_not_refresh_api(mock_ctx, monkeypatch):
+    a = helpers.app(mock_ctx)
+    a.config.use_kerberos = True
+    refresh = AsyncMock()
+    monkeypatch.setattr(helpers, "kerberos_auth", refresh)
+    url = f"{a.config.base_url}/log"
+    external = "https://logs.example.com/download"
+    route = respx.get(url).respond(302, headers={"Location": external})
+    target = respx.get(external).respond(401)
+    assert (await helpers.fetch_log_url(a, url)).status_code == 401
+    refresh.assert_not_awaited()
+    assert route.call_count == target.call_count == 1
+
+
+@pytest.mark.parametrize("external", ["/local", "https://logs.example.com/download"])
+@respx.mock
+async def test_authenticated_log_redirect_does_not_replay_disconnect(mock_ctx, external):
+    a = helpers.app(mock_ctx)
+    url = f"{a.config.base_url}/log"
+    route = respx.get(url).respond(302, headers={"Location": external})
+    target = respx.get(httpx.URL(url).join(external)).mock(
+        side_effect=httpx.RemoteProtocolError(_EOF)
+    )
+    with pytest.raises(httpx.RemoteProtocolError):
+        await helpers.stream_log(a, url)
+    assert route.call_count == target.call_count == 1
+    assert not a._read_retries
+
+
+@respx.mock
+async def test_log_redirect_limit_spans_both_clients(mock_ctx):
+    a = helpers.app(mock_ctx)
+    a.client.max_redirects = 1
+    route = respx.get().respond(302, headers={"Location": "https://logs.example.com/download"})
+    with pytest.raises(httpx.TooManyRedirects):
+        await helpers.stream_log(a, f"{a.config.base_url}/log")
+    assert route.call_count == 2
+
+
+@respx.mock
+async def test_log_redirect_upgrade_does_not_forward_api_authorization(mock_ctx):
+    a = helpers.app(mock_ctx)
+    a.config.base_url = "http://zuul.example.com"
+    a.client.headers["Authorization"] = "Bearer private"
+    url = "https://zuul.example.com/file"
+    route = respx.get().mock(
+        side_effect=[httpx.Response(301, headers={"Location": url}), httpx.Response(200)]
+    )
+    await helpers.fetch_log_url(a, "HTTP://zuul.example.com:80/log")
+    assert "authorization" in route.calls[0].request.headers
+    assert "authorization" not in route.calls[1].request.headers
+
+
+@respx.mock
+async def test_log_redirect_same_origin_challenge_still_refreshes(mock_ctx, monkeypatch):
+    a = helpers.app(mock_ctx)
+    a.config.use_kerberos = True
+    refresh = AsyncMock()
+    monkeypatch.setattr(helpers, "kerberos_auth", refresh)
+    url = f"{a.config.base_url}/log"
+    route = respx.get(url).respond(302, headers={"Location": "/file"})
+    target = respx.get(f"{a.config.base_url}/file").mock(
+        side_effect=[httpx.Response(401), httpx.Response(200, content=b"ok")]
+    )
+    assert await helpers.stream_log(a, url) == (b"ok", False)
+    refresh.assert_awaited_once()
+    assert route.call_count == target.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "location", ["https://user@logs.example.com/file", "ftp://logs.example.com/file"]
+)
+@respx.mock
+async def test_log_redirect_rejects_userinfo_and_non_http_schemes(mock_ctx, location):
+    a = helpers.app(mock_ctx)
+    route = respx.get().mock(
+        side_effect=[httpx.Response(302, headers={"Location": location}), httpx.Response(200)]
+    )
+    with pytest.raises(httpx.UnsupportedProtocol, match="Invalid log redirect URL"):
+        await helpers.stream_log(a, f"{a.config.base_url}/log")
+    assert route.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("size", "drain"), [(0, True), (96, True), (4096, True), (4097, False), (None, False)]
+)
+@respx.mock
+async def test_log_redirect_drains_only_small_bounded_bodies(mock_ctx, size, drain):
+    a = helpers.app(mock_ctx)
+    events = []
+
+    class RedirectBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            events.append("read")
+            if size:
+                yield b"x" * size
+
+        async def aclose(self):
+            events.append("closed")
+
+    # Keep HTTP/1.1 connections reusable without ever decoding intermediate content.
+    headers = {"Location": "/file", "Content-Encoding": "gzip"}
+    if size is not None:
+        headers["Content-Length"] = str(size)
+    respx.get(f"{a.config.base_url}/log").mock(
+        return_value=httpx.Response(302, headers=headers, stream=RedirectBody())
+    )
+    respx.get(f"{a.config.base_url}/file").respond(200, content=b"ok")
+    assert await helpers.stream_log(a, f"{a.config.base_url}/log") == (b"ok", False)
+    assert events == (["read", "closed"] if drain else ["closed"])
