@@ -8,10 +8,10 @@ RUN dnf -y --setopt=install_weak_deps=False --setopt=gpgcheck=1 --setopt=tsflags
         install python3-devel krb5-devel gcc tar gzip ca-certificates && \
     tar -xf "/tmp/uv-$TARGETARCH.tar.gz" -C /usr/local/bin --strip-components=1 --wildcards '*/uv'
 WORKDIR /app
-COPY pyproject.toml README.md ./
+COPY pyproject.toml uv.lock README.md ./
 COPY src/ src/
-RUN uv venv --python /usr/bin/python3 /opt/venv && \
-    uv pip install --no-cache --python /opt/venv/bin/python ".[kerberos]" && \
+RUN UV_PROJECT_ENVIRONMENT=/opt/venv uv sync --locked --no-cache --no-editable \
+        --no-default-groups --extra kerberos --python /usr/bin/python3 --no-python-downloads && \
     uv pip check --python /opt/venv/bin/python
 
 FROM oracle AS sqlite-build

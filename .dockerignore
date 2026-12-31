@@ -1,6 +1,7 @@
 # Only send build inputs to the builder.
 **
 !pyproject.toml
+!uv.lock
 !README.md
 !scripts/smoke_install.py
 !src/
