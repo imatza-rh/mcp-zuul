@@ -33,6 +33,20 @@ def test_runtime_is_distinct_from_the_vendor_probe():
     assert 'ENTRYPOINT ["mcp-zuul"]' in final
 
 
+def test_runtime_uses_checked_lock_and_only_the_kerberos_extra():
+    docker = (ROOT / "Dockerfile").read_text()
+    build = docker.split("FROM oracle AS build", 1)[1].split("FROM oracle AS sqlite-build", 1)[0]
+    assert "!uv.lock" in (ROOT / ".dockerignore").read_text().splitlines()
+    assert "COPY pyproject.toml uv.lock README.md ./" in build
+    assert "UV_PROJECT_ENVIRONMENT=/opt/venv uv sync" in build
+    assert "--locked" in build and "--frozen" not in build
+    assert "--no-editable" in build and "--no-default-groups" in build
+    assert re.findall(r"--extra[= ](\S+)", build) == ["kerberos"]
+    assert "--all-extras" not in build and "uv pip install" not in build
+    assert "--python /usr/bin/python3" in build and "--no-python-downloads" in build
+    assert "uv pip check --python /opt/venv/bin/python" in build
+
+
 def test_build_checks_the_runtime_without_network_access():
     dockerfile = (ROOT / "Dockerfile").read_text()
     assert "RUN --network=none" in dockerfile
