@@ -1,6 +1,9 @@
 name: Fuzz
 
 on:
+  pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
   schedule:
     - cron: "30 3 * * 1"  # Weekly, offset from other scheduled jobs.
@@ -9,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: fuzz-${{ github.ref }}
+  group: fuzz-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -24,9 +27,15 @@ jobs:
         with:
           version: "0.14.0"
           enable-cache: false
-      - name: Install package and Atheris
+      - name: Install locked package and pinned Atheris wheel
         run: |
-          uv venv --python 3.12
-          uv pip install atheris .
+          uv sync --locked --no-editable --no-default-groups --python 3.12
+          uv pip install --only-binary=:all: --require-hashes --no-deps -r requirements-fuzz.txt
       - name: Fuzz parsers and log search
-        run: uv run --no-sync python scripts/fuzz_targets.py -max_total_time=120 -rss_limit_mb=2048
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            budget=(-max_total_time=120)
+          else
+            budget=(-seed=47 -runs=5000)
+          fi
+          .venv/bin/python -I scripts/fuzz_targets.py "${budget[@]}" -rss_limit_mb=2048

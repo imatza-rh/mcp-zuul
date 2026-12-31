@@ -29,7 +29,7 @@ audit: ## Check resolved runtime, optional and development dependencies for advi
 	@set -eu; req=$$(mktemp); trap 'rm -f "$$req"' EXIT; \
 	uv export --locked --all-extras --no-emit-project --format requirements-txt > "$$req"; \
 	uv run --locked --extra dev pip-audit --strict --require-hashes --disable-pip -r "$$req"
-	uv run --locked --extra dev pip-audit --strict --require-hashes --disable-pip -r requirements-docs.txt
+	uv run --locked --extra dev pip-audit --strict --require-hashes --disable-pip -r requirements-docs.txt -r requirements-fuzz.txt
 
 docs: ## Serve docs locally (http://127.0.0.1:8001)
 	uvx --with mkdocs-material mkdocs serve -a 127.0.0.1:8001
