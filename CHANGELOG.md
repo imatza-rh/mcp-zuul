@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.12.0] - 2026-12-31
+
+### Security
+- Grep patterns in `get_build_log`, `tail_build_log`, and `browse_build_logs` are compiled with a non-backtracking Rust regex engine, eliminating regular-expression denial-of-service from pathological patterns (#47). Lookaround and backreference constructs are rejected up front with a clear error message
+- Log reads are bounded server-wide: total streaming memory budget, concurrent-read cap with a bounded queue, and a per-read deadline (defaults: 150 MiB budget, 5 concurrent reads, 10 queued, 300s deadline)
+- Weekly Atheris fuzzing of the log-text parsers and bounded log-search machinery (`scripts/fuzz_targets.py`, scheduled via `.github/workflows/fuzz.yml`)
+
+### Added
+- `has_more` field in log-tool responses marking truncated or partial results so callers know when to page
+- Configuration knobs for the log-read bounds: `ZUUL_LOG_BUDGET_MIB`, `ZUUL_LOG_MAX_ACTIVE`, `ZUUL_LOG_MAX_QUEUE`, `ZUUL_LOG_DEADLINE`
+- `browse_build_logs` returns log content in pages of up to 200 lines
+
+### Changed
+- CI test matrix adds Python 3.14; pull requests (including stacked ones) run container build gates on amd64 and arm64 plus audit, dependency-review, pattern-policy, secrets, docs, and workflow checks
+- `uv.lock` is committed to the repository and installs use `--locked` for reproducible environments
+- Release pipeline split into least-privilege jobs (build, publish, attest, registry) with digest-verified artifact handoff between stages
+- Failed diagnosis workers are drained before their slots are released; duplicate build formatting and overlapping API reads removed
+
+### Fixed
+- Grep fast-path probe lowercases the query before matching, so queries containing uppercase letters are no longer misreported as zero matches
+- SQLite RPM `tcltest` segfault in container image builds fixed via upstream-compatible test patches
+- Grype scanner database hash validation enabled at all scan gates
+
+### Performance
+- Log grep is ~3.5x faster with ~61% lower peak memory on a 10 MB log benchmark; sparse and long log records skip redundant scans during result counting
+
 ## [0.11.1] - 2026-11-18
 
 ### Fixed
