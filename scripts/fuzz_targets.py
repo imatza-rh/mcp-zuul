@@ -14,9 +14,13 @@ from pathlib import Path
 
 import atheris
 
+# Instrument everything before importing the targets so libFuzzer gets
+# coverage feedback (without this it runs as a blind blackbox).
+atheris.instrument_all()
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from mcp_zuul import log_search, parsers
+from mcp_zuul import log_search, parsers  # noqa: E402
 
 # Bound input size so each fuzz iteration stays fast; the parsers must be
 # robust to any byte content, and shallow depth finds shallow crashes.
