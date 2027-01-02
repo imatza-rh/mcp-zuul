@@ -8,7 +8,7 @@ from mcp.server.mcpserver import Context
 
 from ..errors import handle_errors
 from ..formatters import fmt_job_variants, fmt_project
-from ..helpers import api, app, clean, safepath
+from ..helpers import _sanitize_url, api, app, clean, safepath
 from ..helpers import tenant as _tenant
 from ..server import mcp
 from ._common import _READ_ONLY
@@ -542,7 +542,8 @@ async def get_badge(
     if branch:
         params["branch"] = branch
     a = app(ctx)
-    url = f"{a.config.base_url}/tenant/{safepath(t)}/badge"
+    base = _sanitize_url(a.config.base_url)
+    url = f"{base}/tenant/{safepath(t)}/badge"
     qs = urlencode(params)
     return json.dumps(
         clean(
