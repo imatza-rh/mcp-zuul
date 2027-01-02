@@ -1,6 +1,7 @@
 """Exercise release credential boundaries and the real registry verification step."""
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -11,7 +12,24 @@ from textwrap import dedent
 
 import pytest
 
-WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOWS = ROOT / ".github/workflows"
+
+
+def test_registry_declares_required_url_and_secret_token():
+    manifest = json.loads((ROOT / "server.json").read_text())
+    (package,) = (p for p in manifest["packages"] if p["registryType"] == "pypi")
+    variables = package["environmentVariables"]
+    inputs = {item["name"]: item for item in variables}
+    assert len(inputs) == len(variables)
+    assert {"ZUUL_URL", "ZUUL_AUTH_TOKEN", "ZUUL_USE_KERBEROS"} <= inputs.keys()
+    for name, item in inputs.items():
+        # Schema validation allows unknown keys that the registry silently drops.
+        assert "required" not in item
+        assert item.get("isRequired", False) is (name == "ZUUL_URL")
+        assert item.get("isSecret", False) is (name == "ZUUL_AUTH_TOKEN")
+    # Never publish a literal token, default or example in the public manifest.
+    assert inputs["ZUUL_AUTH_TOKEN"].keys() <= {"name", "description", "isSecret", "isRequired"}
 
 
 def test_build_jobs_do_not_receive_publication_credentials():
