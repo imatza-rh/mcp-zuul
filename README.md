@@ -258,6 +258,7 @@ claude mcp add zuul \
 | `ZUUL_AUTH_TOKEN` | No | — | Bearer token for authenticated instances |
 | `ZUUL_USE_KERBEROS` | No | `false` | Enable Kerberos/SPNEGO authentication |
 | `ZUUL_TIMEOUT` | No | `30` | HTTP timeout in seconds, including the entire API GET retry cycle |
+| `ZUUL_LOG_ALLOWED_ORIGINS` | No | Unrestricted HTTP(S) | [Exact origins](docs/getting-started.md#log-origins) allowed for log requests and redirects, including the Zuul origin if needed |
 | `ZUUL_LOG_BUDGET_MIB` | No | `150` | Estimated payload budget for concurrent log operations per MCP lifespan |
 | `ZUUL_LOG_MAX_ACTIVE` | No | `5` | Maximum active log operations |
 | `ZUUL_LOG_MAX_QUEUE` | No | `10` | Waiting operations before the server reports busy. Set to `0` to disable waiting. |

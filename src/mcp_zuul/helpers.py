@@ -13,7 +13,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import Any, Literal, cast
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -22,7 +22,7 @@ from mcp.server.mcpserver import Context
 
 from . import auth
 from .auth import kerberos_auth
-from .config import Config
+from .config import Config, http_origin
 from .log_work import LogCapacity, log_step, read_timeout, remaining_log_time
 
 log = logging.getLogger("zuul-mcp")
@@ -234,6 +234,7 @@ class _ReadRetry:
         timeout: httpx.Timeout | None = None,
         follow_redirects: bool,
         retry_disconnect: bool = True,
+        method: Literal["GET", "HEAD"] = "GET",
     ) -> AsyncIterator[httpx.Response]:
         """Retry only a disconnect while awaiting the original GET's headers."""
         while True:
@@ -242,7 +243,7 @@ class _ReadRetry:
                 await self.app.ensure_authenticated()
                 self.check_deadline()
             request = client.build_request(
-                "GET", url, params=params, headers=headers, timeout=timeout or client.timeout
+                method, url, params=params, headers=headers, timeout=timeout or client.timeout
             )
             try:
                 response = await client.send(
@@ -394,19 +395,32 @@ _MAX_FETCH_BYTES = 20 * 1024 * 1024  # 20 MB (for JSON log files)
 _STREAM_DEADLINE_SECS = 300  # 5 minutes total streaming deadline
 
 
-def _origin(url: httpx.URL) -> tuple[str, str, int | None]:
-    # HTTPX can retain an explicit default port when the input scheme has mixed case.
-    port = url.port
-    if port is None:
-        port = {"http": 80, "https": 443}.get(url.scheme)
-    return url.scheme, url.host, port
+def _valid_log_authority(target: httpx.URL, raw: str) -> bool:
+    # HTTPX normalizes an empty userinfo component away.
+    return bool(target.raw_host) and not target.userinfo and not re.match(r"(?i:https?:)?//@", raw)
+
+
+def parse_log_url(url: str) -> httpx.URL:
+    """Reject malformed targets without exposing hostnames, credentials or signed URLs."""
+    try:
+        target = httpx.URL(url)
+    except (ValueError, httpx.InvalidURL):
+        raise ValueError("Invalid log URL") from None
+    if target.scheme not in ("http", "https"):
+        raise ValueError("Invalid URL scheme for logs (only HTTP and HTTPS allowed)")
+    if not _valid_log_authority(target, url):
+        raise ValueError("Log URLs must have a host and no embedded credentials")
+    return target
 
 
 def pick_client(a: AppContext, url: str | httpx.URL) -> httpx.AsyncClient:
     """Use authenticated requests only for the configured API origin."""
-    api = httpx.URL(a.config.base_url)
-    target = httpx.URL(url) if isinstance(url, str) else url
-    if _origin(api) == _origin(target):
+    target = parse_log_url(url) if isinstance(url, str) else url
+    origin = http_origin(target)
+    allowed = a.config.log_allowed_origins
+    if allowed is not None and origin not in allowed:
+        raise ValueError("Log origin is not permitted by ZUUL_LOG_ALLOWED_ORIGINS")
+    if http_origin(httpx.URL(a.config.base_url)) == origin:
         return a.client
     return a.log_client
 
@@ -439,6 +453,8 @@ async def _open_log(
     target: httpx.URL,
     headers: dict[str, str] | None,
     timeout: httpx.Timeout,
+    *,
+    method: Literal["GET", "HEAD"] = "GET",
 ) -> AsyncIterator[tuple[httpx.Response, bool]]:
     """Follow log redirects without carrying the API session across origins."""
     limit = client.max_redirects
@@ -450,7 +466,8 @@ async def _open_log(
             headers=headers,
             timeout=timeout,
             follow_redirects=False,
-            retry_disconnect=redirects == 0,
+            retry_disconnect=method == "GET" and redirects == 0,
+            method=method,
         ) as response:
             if response.next_request is None:
                 yield response, client is retry.app.client
@@ -463,15 +480,33 @@ async def _open_log(
             # across ports or subdomains. Rebuild from the URL with the selected
             # client. Once the chain leaves the API, never reattach its session.
             target = response.next_request.url
-            # Rebuilding a URL with userinfo would synthesize new Basic credentials.
-            if target.scheme not in ("http", "https") or not target.host or target.userinfo:
+            # HTTPX fills a missing host in absolute Location headers. Only true
+            # relative references may inherit the previous request's authority.
+            location = response.headers["location"]
+            raw = httpx.URL(location)
+            if (
+                target.scheme not in ("http", "https")
+                or not _valid_log_authority(target, location)
+                or ((raw.scheme or location.startswith("//")) and not raw.raw_host)
+            ):
                 raise httpx.UnsupportedProtocol(
                     "Invalid log redirect URL", request=response.request
                 )
+            next_client = pick_client(retry.app, target)
             await _drain_log_redirect(response, retry)
             if client is retry.app.client:
-                client = pick_client(retry.app, target)
+                client = next_client
             redirects += 1
+
+
+@log_step
+async def log_exists(a: AppContext, url: str) -> bool:
+    """Probe a log without downloading its body or following unchecked redirects."""
+    target = parse_log_url(url)
+    client = pick_client(a, target)
+    retry = _ReadRetry(a, asyncio.get_running_loop().time() + remaining_log_time())
+    async with _open_log(retry, client, target, None, client.timeout, method="HEAD") as (resp, _):
+        return resp.status_code == 200
 
 
 @dataclass(slots=True, repr=False)
@@ -506,9 +541,7 @@ async def _stream_response(
 ) -> _LogRead:
     """Read a bounded log with shared retries, auth refresh and decoding fallback."""
     # Use exactly the URL checked for origin when building every fresh GET.
-    target = httpx.URL(url)
-    if target.scheme not in ("http", "https"):
-        raise ValueError(f"Invalid URL scheme: {target.scheme!r}")
+    target = parse_log_url(url)
 
     http = pick_client(a, target)
     if http is a.client:

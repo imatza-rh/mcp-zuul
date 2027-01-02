@@ -70,6 +70,7 @@ All MCP clients use the same JSON structure:
 | `ZUUL_AUTH_TOKEN` | No | - | Bearer token for auth |
 | `ZUUL_USE_KERBEROS` | No | `false` | Enable Kerberos/SPNEGO |
 | `ZUUL_TIMEOUT` | No | `30` | HTTP timeout in seconds, including the entire API GET retry cycle |
+| `ZUUL_LOG_ALLOWED_ORIGINS` | No | Unrestricted HTTP(S) | Comma-separated [log origins](#log-origins) |
 | `ZUUL_LOG_BUDGET_MIB` | No | `150` | Estimated payload budget for concurrent log operations per MCP lifespan |
 | `ZUUL_LOG_MAX_ACTIVE` | No | `5` | Maximum active log operations |
 | `ZUUL_LOG_MAX_QUEUE` | No | `10` | Waiting operations before the server reports busy. Set to `0` to disable waiting. |
@@ -80,6 +81,26 @@ All MCP clients use the same JSON structure:
 | `ZUUL_DISABLED_TOOLS` | No | - | Comma-separated blocklist |
 | `ZUUL_READ_ONLY` | No | `true` | Set `false` for write ops |
 | `LOGJUICER_URL` | No | - | LogJuicer endpoint |
+
+## Log origins
+
+By default, log reads can reach any HTTP or HTTPS origin. For deployments
+with known log hosts, set an explicit list of trusted origins.
+
+```bash
+export ZUUL_LOG_ALLOWED_ORIGINS=https://zuul.example.com,https://logs.example.com:8443
+```
+
+Use `scheme://host` with an optional port. Empty entries, credentials, wildcards,
+paths (even a trailing slash), queries and fragments cause startup to fail.
+The scheme, host and effective port must match exactly. Default ports 80 for
+HTTP and 443 for HTTPS can be omitted. Include the Zuul origin if it serves
+logs and include all required redirect destinations.
+
+This setting covers direct and build-provided log URLs, including diagnostic
+HEAD requests and every redirect. It leaves Zuul API, live console and LogJuicer
+requests unchanged. Log URLs with embedded credentials are always rejected.
+Use network egress controls if you also need to restrict resolved IP addresses.
 
 ## Log resource limits
 
