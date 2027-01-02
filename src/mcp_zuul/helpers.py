@@ -118,8 +118,20 @@ class AppContext:
                     ) from None
                 log.warning("Temporary Kerberos failure (%s), retrying", type(exc).__name__)
                 await _login_sleep(0.5 * 2**attempt)
-            except Exception:
-                # Authentication errors can include signed redirects, tickets or OIDC state.
+            except Exception as exc:
+                # Messages, tracebacks and third-party class names can contain secrets.
+                # Keep the public error uniform even for unexpected backend failures.
+                categories = (
+                    httpx.InvalidURL,
+                    httpx.HTTPError,
+                    RuntimeError,
+                    ValueError,
+                    TypeError,
+                )
+                category = next(
+                    (kind.__name__ for kind in categories if isinstance(exc, kind)), "unexpected"
+                )
+                log.debug("Kerberos authentication failed (%s)", category)
                 raise ValueError(
                     "Kerberos authentication failed. Check your ticket with klist or run kinit."
                 ) from None
