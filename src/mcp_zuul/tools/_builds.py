@@ -17,13 +17,13 @@ from ..helpers import (
     app,
     clean,
     error,
-    pick_client,
+    log_exists,
     safepath,
     stream_log,
     strip_ansi,
 )
 from ..helpers import tenant as _tenant
-from ..log_work import DIAGNOSIS, JUNIT, log_step, reserve, run_log_worker
+from ..log_work import DIAGNOSIS, JUNIT, reserve, run_log_worker
 from ..parsers import _BROAD_ERROR_PATTERN, grep_log_context
 from ..server import mcp
 from ._cleanup import cancel_and_drain
@@ -470,8 +470,7 @@ async def diagnose_build(
         try:
             a = app(ctx)
             target = log_url.rstrip("/") + "/fetch-output.log"
-            resp = await log_step(pick_client(a, target).head)(target, follow_redirects=True)
-            return resp.status_code == 200
+            return await log_exists(a, target)
         except Exception:
             return False
 

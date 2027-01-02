@@ -2,9 +2,60 @@
 
 import logging
 import os
+import re
 from dataclasses import dataclass
+from ipaddress import IPv6Address
+
+import httpx
 
 log = logging.getLogger("zuul-mcp")
+Origin = tuple[str, str, int | None]
+
+
+def http_origin(url: httpx.URL) -> Origin:
+    """Use HTTPX's normalized host and the effective port, including mixed-case schemes."""
+    port = url.port
+    if port is None:
+        port = {"http": 80, "https": 443}.get(url.scheme)
+    host = url.raw_host.decode("ascii")
+    if ":" in host:
+        host = IPv6Address(host).compressed
+    return url.scheme, host, port
+
+
+def _log_origins() -> frozenset[Origin] | None:
+    raw = os.environ.get("ZUUL_LOG_ALLOWED_ORIGINS")
+    if raw is None:
+        return None
+    origins = set()
+    try:
+        for entry in raw.split(","):
+            value = entry.strip()
+            # Validate the raw authority before HTTPX normalizes paths or empty ports.
+            if not re.fullmatch(
+                r"(?i:https?)://(?:\[[0-9a-fA-F:.]+\]|[\w.-]+)(?::[0-9]{1,5})?",
+                value,
+            ):
+                raise ValueError
+            url = httpx.URL(value)
+            if url.port is not None and not 1 <= url.port <= 65535:
+                raise ValueError
+            origin = http_origin(url)
+            host = origin[1].removesuffix(".")
+            if ":" not in host and (
+                len(host) > 253
+                or any(
+                    not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                    for label in host.split(".")
+                )
+            ):
+                raise ValueError
+            origins.add(origin)
+    except (ValueError, httpx.InvalidURL):
+        raise ValueError(
+            "ZUUL_LOG_ALLOWED_ORIGINS must contain comma-separated HTTP(S) origins only"
+        ) from None
+    return frozenset(origins)
 
 
 def _log_limit(name: str, default: int, minimum: int = 1) -> int:
@@ -43,6 +94,7 @@ class Config:
     log_max_active: int = 5
     log_max_queue: int = 10
     log_deadline: int = 300
+    log_allowed_origins: frozenset[Origin] | None = None
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -106,5 +158,6 @@ class Config:
             log_max_active=_log_limit("ZUUL_LOG_MAX_ACTIVE", cls.log_max_active),
             log_max_queue=_log_limit("ZUUL_LOG_MAX_QUEUE", cls.log_max_queue, minimum=0),
             log_deadline=_log_limit("ZUUL_LOG_DEADLINE", cls.log_deadline),
+            log_allowed_origins=_log_origins(),
             logjuicer_url=os.environ.get("LOGJUICER_URL", "").rstrip("/") or None,
         )

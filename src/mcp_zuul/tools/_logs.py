@@ -11,7 +11,7 @@ from io import StringIO
 from itertools import chain, islice
 from time import monotonic
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote
 
 import httpx
 from mcp.server.mcpserver import Context
@@ -25,6 +25,7 @@ from ..helpers import (
     clean,
     error,
     fetch_log_url,
+    parse_log_url,
     safepath,
     stream_log,
     strip_ansi,
@@ -48,7 +49,6 @@ from ._common import (
     _is_error_noise,
     _no_log_url_error,
     _resolve,
-    _validate_log_url,
     log_request,
 )
 
@@ -311,7 +311,7 @@ async def get_build_log(
 
     log_url: str = ""
     if direct_log_url:
-        _validate_log_url(direct_log_url)
+        parse_log_url(direct_log_url)
         log_url = direct_log_url
         build: dict = {}
     else:
@@ -412,7 +412,7 @@ async def browse_build_logs(
     """
     log_url: str = ""
     if direct_log_url:
-        _validate_log_url(direct_log_url)
+        parse_log_url(direct_log_url)
         log_url = direct_log_url
         build: dict = {}
     else:
@@ -421,10 +421,6 @@ async def browse_build_logs(
         log_url = build.get("log_url") or ""
     if not log_url:
         return _no_log_url_error(build, uuid)
-
-    parsed = urlparse(log_url)
-    if parsed.scheme not in ("http", "https"):
-        return error(f"Invalid log URL scheme: {parsed.scheme}")
 
     # Prevent path traversal (decode first to catch %2e%2e/%2f)
     if ".." in unquote(path).split("/"):
@@ -568,7 +564,7 @@ async def tail_build_log(
     """
     log_url: str = ""
     if direct_log_url:
-        _validate_log_url(direct_log_url)
+        parse_log_url(direct_log_url)
         log_url = direct_log_url
         build: dict = {}
     else:
