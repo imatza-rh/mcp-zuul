@@ -4,6 +4,7 @@ import asyncio
 import gzip
 import json
 import os
+import secrets
 import ssl
 import time as _time
 from unittest.mock import patch
@@ -329,6 +330,20 @@ class TestParseIsoTimestamp:
 
 
 class TestConfig:
+    def test_credentials_stay_out_of_debug_output(self, mock_ctx):
+        app = mock_ctx.request_context.lifespan_context
+        config = app.config
+        marker = secrets.token_hex(16)
+        config.auth_token = marker
+        config.base_url = "https://zuul.example.com/path-marker"
+        config.logjuicer_url = "https://reports.example.com/?key=query-marker"
+
+        for output in (repr(config), str(config), repr(app), str(app)):
+            assert marker not in output
+            assert "path-marker" not in output
+            assert "query-marker" not in output
+        assert config.auth_token == marker
+
     def test_from_env_minimal(self):
         with patch.dict(os.environ, {"ZUUL_URL": "https://zuul.example.com"}, clear=False):
             config = Config.from_env()

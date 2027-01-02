@@ -18,7 +18,8 @@ def _log_limit(name: str, default: int, minimum: int = 1) -> int:
     return value
 
 
-@dataclass
+# Tokens and configured URLs can contain credentials, including in nested reprs.
+@dataclass(repr=False)
 class Config:
     """Server configuration loaded from environment variables.
 
