@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from scripts import scan_image
 from scripts.scan_image import validate
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "check_image.sh"
@@ -102,6 +103,71 @@ def evidence(arch="amd64", digest="sha256:" + "1" * 64, high=False):
     return report, inventory
 
 
+def xml_evidence(high=False):
+    report, _ = evidence(high=high)
+    report["source"] = {"type": "sbom-file", "target": str(scan_image.XML_SBOM)}
+    inventory = json.loads(scan_image.XML_SBOM.read_bytes())
+    # Grype reorders components and can output a newer CycloneDX schema.
+    inventory["components"].reverse()
+    inventory["specVersion"] = "1.7"
+    return report, inventory
+
+
+def write_xml_evidence(tmp_path, high=False):
+    report, inventory = xml_evidence(high)
+    (tmp_path / "xml-report").write_text(json.dumps(report))
+    (tmp_path / "xml-inventory").write_text(json.dumps(inventory))
+
+
+@pytest.mark.parametrize(("severity", "status"), [("Medium", 0), ("High", 2), ("Critical", 2)])
+def test_xml_scan_preserves_severity_threshold(severity, status):
+    report, inventory = xml_evidence()
+    report["matches"].append({"vulnerability": {"severity": severity}})
+    scan_image.validate_xml(report, inventory, DB, status)
+    with pytest.raises(ValueError, match="status disagrees"):
+        scan_image.validate_xml(report, inventory, DB, 2 - status)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing",
+        "duplicate",
+        "cpe",
+        "purl",
+        "version",
+        "name",
+        "type",
+        "format",
+        "database",
+        "source",
+        "ignore",
+        "filtered",
+    ],
+)
+def test_reject_incomplete_xml_scan(case):
+    report, inventory = xml_evidence()
+    components = inventory["components"]
+    if case == "missing":
+        components.pop()
+    elif case == "duplicate":
+        components.append(components[0])
+    elif case in ("cpe", "purl", "version", "name", "type"):
+        components[0][case] = "changed"
+    elif case == "format":
+        inventory["bomFormat"] = "unexpected"
+    elif case == "database":
+        report["descriptor"]["db"]["status"]["built"] = "different"
+    elif case == "source":
+        report["source"]["target"] = "unrelated.cdx.json"
+    elif case == "ignore":
+        report["ignoredMatches"] = [{"artifact": {"name": "libexpat"}}]
+    elif case == "filtered":
+        report["descriptor"]["configuration"]["only-fixed"] = True
+    with pytest.raises(ValueError):
+        scan_image.validate_xml(report, inventory, DB, 0)
+
+
 @pytest.mark.skipif(not shutil.which("sh"), reason="CI image scan requires a POSIX shell")
 @pytest.mark.parametrize("archive", ["oci-archive", "docker-archive"])
 @pytest.mark.parametrize(("export_status", "scan_status"), [(0, 0), (0, 1), (0, 2), (16, 0)])
@@ -109,6 +175,7 @@ def test_image_scan_uses_local_archive_and_propagates_failures(
     tmp_path, archive, export_status, scan_status
 ):
     report, inventory = evidence(high=scan_status == 2)
+    write_xml_evidence(tmp_path)
     (tmp_path / "control.json").write_text(json.dumps(control("x86_64")))
     (tmp_path / "report").write_text(json.dumps(report))
     (tmp_path / "inventory").write_text(json.dumps(inventory))
@@ -134,9 +201,11 @@ fi
 set -eu
 test "$1" = "--config"
 test "$(cat "$2")" = '{}'
-if [ "$6" = table ] && [ "$7" != -o ]; then
+if [ "$6" = table ] && [ "${11%%:*}" = sbom ]; then
     test "$GRYPE_DB_AUTO_UPDATE" = false
-    test -f "${7#sbom:}"
+    test -f "${11#sbom:}"
+    cp xml-report "${8#json=}"
+    cp xml-inventory "${10#cyclonedx-json=}"
     touch checked-xml
     exit 0
 fi

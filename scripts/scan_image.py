@@ -62,7 +62,8 @@ def check_inventory(bom, arch, digest):
         raise ValueError(f"Missing runtime packages: {sorted(missing)}")
 
 
-def validate(report, bom, arch, manifest, status):
+def check_report(report, status):
+    """Apply the same Grype policy to the runtime and its supplemental inventory."""
     descriptor = report["descriptor"]
     config = descriptor["configuration"]
     filters = (
@@ -87,6 +88,35 @@ def validate(report, bom, arch, manifest, status):
         or report.get("ignoredMatches", []) != []
     ):
         raise ValueError("Expected unfiltered Grype High scan with a valid database")
+    matches = report["matches"]
+    if not isinstance(matches, list):
+        raise ValueError("Invalid Grype match list")
+    high = any(m["vulnerability"]["severity"] in ("High", "Critical") for m in matches)
+    if status != (2 if high else 0):
+        raise ValueError("Grype status disagrees with High findings")
+
+
+def validate_xml(report, bom, db, status):
+    check_report(report, status)
+    if report["descriptor"]["db"]["status"] != db or report["source"] != {
+        "type": "sbom-file",
+        "target": str(XML_SBOM),
+    }:
+        raise ValueError("XML scan used a different database or inventory")
+
+    def components(inventory):
+        if inventory["bomFormat"] != "CycloneDX" or not inventory["components"]:
+            raise ValueError("Invalid XML component inventory")
+        fields = ("type", "name", "version", "purl", "cpe")
+        return sorted(tuple(item[key] for key in fields) for item in inventory["components"])
+
+    # Compare the catalogued components even when no vulnerabilities match.
+    if components(bom) != components(json.loads(XML_SBOM.read_bytes())):
+        raise ValueError("Grype did not scan the complete XML inventory")
+
+
+def validate(report, bom, arch, manifest, status):
+    check_report(report, status)
 
     target = report["source"]["target"]
     expected = target["labels"]["io.github.imatza-rh.mcp-zuul.xml-sbom-sha256"]
@@ -102,13 +132,7 @@ def validate(report, bom, arch, manifest, status):
     ):
         raise ValueError("Unexpected image, manifest or operating system")
     check_inventory(bom, arch, digest)
-    matches = report["matches"]
-    if not isinstance(matches, list):
-        raise ValueError("Invalid Grype match list")
-    high = any(m["vulnerability"]["severity"] in ("High", "Critical") for m in matches)
-    if status != (2 if high else 0):
-        raise ValueError("Grype status disagrees with High findings")
-    for match in matches:
+    for match in report["matches"]:
         ids = {v["id"] for v in (match["vulnerability"], *match.get("relatedVulnerabilities", []))}
         if ids & (TARGETS | {"CVE-2026-159452"}):
             print("SQLite security advisory detected", file=sys.stderr)
@@ -153,6 +177,14 @@ def check_oracle(command, env, arch, db):
     raise ValueError("Oracle feed did not confirm both SQLite fixes")
 
 
+def run_grype(command, env, tmp, stem, source):
+    report = tmp / f"{stem}.json"
+    inventory = tmp / f"{stem}.cdx.json"
+    outputs = ["-o", "table", "-o", f"json={report}", "-o", f"cyclonedx-json={inventory}"]
+    status = subprocess.run([*command, *outputs, source], env=env, check=False).returncode
+    return status, report, inventory
+
+
 def scan(tmp, archive, arch, manifest):
     # Drop settings that might hide a component before it reaches Grype.
     env = {
@@ -172,27 +204,24 @@ def scan(tmp, archive, arch, manifest):
     if manifest:
         env["GRYPE_DB_AUTO_UPDATE"] = "false"
         command.extend(["--platform", f"linux/{arch}"])
-    report = tmp / f"{arch}.json"
-    inventory = tmp / f"{arch}.cdx.json"
-    command.extend(
-        ["-o", "table", "-o", f"json={report}", "-o", f"cyclonedx-json={inventory}", archive]
-    )
-    status = subprocess.run(command, env=env, check=False).returncode
+    status, report, inventory = run_grype(command, env, tmp, arch, archive)
     if status not in (0, 2):
         return status
     try:
         evidence = json.loads(report.read_bytes())
         outcome = validate(evidence, json.loads(inventory.read_bytes()), arch, manifest, status)
-        if outcome == 0:
-            check_oracle(probe, env, arch, evidence["descriptor"]["db"]["status"])
-            # Grype does not automatically scan nested component inventories.
-            # Scan the exact file that Docker copies into the application venv.
-            return subprocess.run(
-                [*probe, "-o", "table", f"sbom:{XML_SBOM}"],
-                env={**env, "GRYPE_DB_AUTO_UPDATE": "false"},
-                check=False,
-            ).returncode
-        return outcome
+        if outcome:
+            return outcome
+        db = evidence["descriptor"]["db"]["status"]
+        check_oracle(probe, env, arch, db)
+        # Grype does not automatically scan nested component inventories.
+        env["GRYPE_DB_AUTO_UPDATE"] = "false"
+        status, report, inventory = run_grype(probe, env, tmp, f"{arch}.xml", f"sbom:{XML_SBOM}")
+        if status in (0, 2):
+            validate_xml(
+                json.loads(report.read_bytes()), json.loads(inventory.read_bytes()), db, status
+            )
+        return status
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         # Preserve a High failure even if that image also fails inventory checks.
         # The release loop must still report the other platform's scan.

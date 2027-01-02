@@ -10,7 +10,7 @@ from textwrap import dedent
 
 import pytest
 
-from tests.test_image_scan import control, evidence
+from tests.test_image_scan import control, evidence, write_xml_evidence
 
 ROOT = Path(__file__).resolve().parents[1]
 CPUS = ("amd64", "arm64")
@@ -53,6 +53,7 @@ def test_release_permissions_and_artifact_handoff():
         ("clean", 0),
         ("xml-finding", 2),
         ("xml-error", 8),
+        ("xml-no-output", 1),
         ("wrong-db", 1),
         ("wrong-feed", 1),
         ("missing-cve", 1),
@@ -78,6 +79,7 @@ def test_release_permissions_and_artifact_handoff():
     ],
 )
 def test_release_gate(tmp_path, scenario, expected):
+    write_xml_evidence(tmp_path, high=scenario == "xml-finding")
     manifests = [
         {
             "digest": "sha256:" + hashlib.sha256(cpu.encode()).hexdigest(),
@@ -152,10 +154,13 @@ if [ "$3" = db ]; then
     exit 0
 fi
 if [ "$6" = table ]; then
-    test -f "${7#sbom:}"
+    test -f "${11#sbom:}"
     test "$GRYPE_DB_AUTO_UPDATE" = false
-    if [ "$CASE" = xml-finding ]; then exit 2; fi
     if [ "$CASE" = xml-error ]; then exit 8; fi
+    if [ "$CASE" = xml-no-output ] && [ "$(tail -1 scanned)" = arm64 ]; then exit 0; fi
+    cp xml-report "${8#json=}"
+    cp xml-inventory "${10#cyclonedx-json=}"
+    if [ "$CASE" = xml-finding ]; then exit 2; fi
     exit 0
 fi
 if [ "$6" = json ]; then
@@ -196,7 +201,7 @@ if [ "$CASE" = "$cpu" ] || [ "$CASE/$cpu" = high-old-sqlite/amd64 ]; then exit 2
         ),
     )
     assert result.returncode == expected
-    if scenario in ("clean", "high-old-sqlite", *CPUS):
+    if scenario in ("clean", "high-old-sqlite", "xml-finding", *CPUS):
         assert (tmp_path / "scanned").read_text().splitlines() == list(CPUS)
 
 
