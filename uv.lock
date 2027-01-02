@@ -1099,12 +1099,12 @@ kerberos = [
 
 [package.metadata]
 requires-dist = [
-    { name = "anyio", specifier = ">=4" },
+    { name = "anyio", specifier = ">=4.14.2" },
     { name = "defusedxml", specifier = ">=0.7.1" },
     { name = "gssapi", marker = "extra == 'kerberos'", specifier = ">=1.8.0" },
     { name = "httpx", specifier = ">=0.28.0" },
     { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6.112" },
-    { name = "mcp", specifier = ">=2.0.0,<3.0.0" },
+    { name = "mcp", specifier = ">=2.2.0,<3.0.0" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.14" },
     { name = "pip-audit", marker = "extra == 'dev'", specifier = ">=2.7" },
     { name = "pydantic-core", specifier = ">=2.41.0" },
