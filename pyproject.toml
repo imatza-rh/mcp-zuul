@@ -24,8 +24,8 @@ classifiers = [
     "Topic :: System :: Systems Administration",
 ]
 dependencies = [
-    "mcp>=2.0.0,<3.0.0",
-    "anyio>=4",
+    "mcp>=2.2.0,<3.0.0",
+    "anyio>=4.14.2",
     "httpx>=0.28.0",
     "defusedxml>=0.7.1",
     "pydantic-core>=2.41.0",
