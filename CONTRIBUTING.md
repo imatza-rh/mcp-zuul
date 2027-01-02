@@ -76,14 +76,28 @@ Additional local checks require separate tools.
 - Run `python3 -I scripts/check_codeql.py DIRECTORY --exceptions .github/security-exceptions.json`
   with a directory of CodeQL SARIF files and Python 3.11 or newer.
 
-The Docker tag workflow builds one OCI archive. It verifies the Buildx
-index digest, then scans both platforms with the same Grype database
-and checks each result against its platform's manifest digest. To run
+The Docker tag workflow builds AMD64 and ARM64 images in parallel on
+native runners. Each build exports an OCI archive with its own SBOM
+and provenance. A read-only job downloads both archives by artifact ID,
+verifies the Buildx digests, platforms, source labels and attestation subjects, then
+combines the original descriptors into one index. The job scans both
+platforms with the same Grype database and checks each result against
+its platform's manifest digest. To run
 the gate locally with Grype, Skopeo and jq, use
 `bash scripts/check_release.sh release.tar sha256:<index-digest>`.
 Only a successful build hands the archive to the publish job. That
 job checks the archive checksum before registry login and preserves
 the scanned digests, SBOM and provenance when copying each tag.
+
+Changes to the Docker workflows and release scan scripts exercise both
+native builds and the final scan on pull requests. Publication is skipped.
+If the latest stable GitHub release has no versioned image, run the Docker
+workflow on main with the existing tag as the `tag` input. It verifies
+that the tag belongs to main, builds that exact commit and rechecks the
+release, revision and registry before publishing. The GitHub attestation
+identifies the recovery workflow on main. The image revision label and
+BuildKit provenance identify the tagged source. Inspect any partial
+publication separately. Never move a release tag to retry a build.
 
 ## Release and Pages checks
 

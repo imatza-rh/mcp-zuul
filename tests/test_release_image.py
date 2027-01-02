@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from textwrap import dedent
 
 import pytest
 
@@ -19,10 +20,23 @@ def test_release_permissions_and_artifact_handoff():
     workflow = (ROOT / ".github/workflows/docker.yml").read_text()
     build, publish = workflow.split("\n  publish:\n")
     assert "push: true" not in build and "write" not in build
-    assert "type=oci,dest=" in build and "platforms: linux/amd64,linux/arm64" in build
-    assert "sbom: true" in build and "provenance: mode=max" in build
+    native = (ROOT / ".github/workflows/native-image.yml").read_text()
+    assert "write" not in native and "push: true" not in native
+    assert "qemu" not in (build + native).lower()
+    assert "ubuntu-24.04-arm" in native and "ubuntu-24.04" in native
+    assert "type=oci,dest=" in native and "platforms: linux/${{ inputs.arch }}" in native
+    assert "sbom: true" in native and "provenance: mode=max" in native
+    assert "needs: [verify, amd64, arm64]" in build and "digest-mismatch: error" in build
+    for arch in CPUS:
+        assert f"arch: {arch}" in build
+        assert f"needs.{arch}.outputs.artifact" in build
+        assert f"needs.{arch}.outputs.digest" in build
+    assert build.index("scripts/assemble_oci.py") < build.index("scripts/check_release.sh")
     assert build.index("scripts/check_release.sh") < build.index("actions/upload-artifact@")
-    assert "needs: build" in publish and "actions/checkout" not in publish
+    assert "pull_request:" in build and "scripts/assemble_oci.py" in build
+    assert "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')" in publish
+    assert "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'" in publish
+    assert "needs: [verify, build]" in publish and "actions/checkout" not in publish
     assert "artifact-ids: ${{ needs.build.outputs.artifact }}" in publish
     assert "digest-mismatch: error" in publish
     assert publish.index("sha256sum --check") < publish.index("docker/login-action@")
@@ -184,3 +198,102 @@ if [ "$CASE" = "$cpu" ] || [ "$CASE/$cpu" = high-old-sqlite/amd64 ]; then exit 2
     assert result.returncode == expected
     if scenario in ("clean", "high-old-sqlite", *CPUS):
         assert (tmp_path / "scanned").read_text().splitlines() == list(CPUS)
+
+
+def workflow_step(name):
+    workflow = (ROOT / ".github/workflows/docker.yml").read_text()
+    step = workflow.split(f"- name: {name}", 1)[1].split("\n      - ", 1)[0]
+    return dedent(step.split("run: |\n", 1)[1])
+
+
+@pytest.mark.parametrize("scenario", ["valid", "branch", "malformed", "old", "unrelated"])
+def test_recovery_source(tmp_path, scenario):
+    script = workflow_step("Resolve the latest published tag for recovery")
+    stubs = """
+    gh() { echo "$LATEST"; }
+    git() {
+        case "$1" in
+            merge-base) [[ "$2" == --is-ancestor && "$3" == 'refs/tags/v0.12.0^{commit}' && "$4" == main-sha && "$RELATED" == yes ]] ;;
+            switch) [[ "$2" == --detach && "$3" == 'refs/tags/v0.12.0^{commit}' ]] && touch selected ;;
+            *) return 1 ;;
+        esac
+    }
+    """
+    tag = "v0.12.0"
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", stubs + script],
+        cwd=tmp_path,
+        env=dict(
+            os.environ,
+            GITHUB_REPOSITORY="example/repo",
+            GITHUB_REF="refs/heads/other" if scenario == "branch" else "refs/heads/main",
+            GITHUB_SHA="main-sha",
+            TAG=tag + "^" if scenario == "malformed" else tag,
+            LATEST="v0.12.1" if scenario == "old" else tag,
+            RELATED="no" if scenario == "unrelated" else "yes",
+        ),
+    )
+    assert (result.returncode == 0) == (scenario == "valid")
+    assert (tmp_path / "selected").exists() == (scenario == "valid")
+
+
+@pytest.mark.skipif(not shutil.which("jq"), reason="Requires jq")
+@pytest.mark.parametrize(
+    "scenario", ["valid", "exists", "bad-list", "empty", "unavailable", "moved", "superseded"]
+)
+def test_recovery_publish_guard(tmp_path, scenario):
+    script = workflow_step("Refuse to overwrite an existing version during recovery")
+    stubs = """
+    gh() {
+        case "$2" in
+          repos/example/repo/releases/latest) echo "$LATEST" ;;
+          repos/example/repo/commits/v0.12.0) echo "$COMMIT" ;;
+          *) return 1 ;;
+        esac
+    }
+    skopeo() {
+        [[ "$1" == list-tags && "$2" == docker://ghcr.io/example/repo ]] || return 1
+        echo "$TAGS"
+        [[ "$AVAILABLE" == yes ]]
+    }
+    """
+    tags = {"exists": ["0.12.0"], "bad-list": [None], "empty": []}.get(scenario, ["0.11.1"])
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", stubs + script],
+        cwd=tmp_path,
+        env=dict(
+            os.environ,
+            GITHUB_REPOSITORY="example/repo",
+            TAG="v0.12.0",
+            REVISION="expected",
+            COMMIT="moved" if scenario == "moved" else "expected",
+            LATEST="v0.12.1" if scenario == "superseded" else "v0.12.0",
+            AVAILABLE="no" if scenario == "unavailable" else "yes",
+            TAGS=json.dumps({"Tags": tags}),
+        ),
+    )
+    assert (result.returncode == 0) == (scenario == "valid")
+
+
+def test_publish_only_the_three_expected_tags(tmp_path):
+    script = workflow_step("Publish the scanned index and its attestations without rebuilding")
+    stubs = """
+    skopeo() {
+        echo "${!#}" >> published
+        echo "$DIGEST" > pushed.digest
+    }
+    """
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", stubs + script],
+        cwd=tmp_path,
+        env=dict(
+            os.environ,
+            VERSION="0.12.0",
+            DIGEST="sha256:" + "1" * 64,
+            GITHUB_REPOSITORY="example/repo",
+        ),
+        check=True,
+    )
+    assert (tmp_path / "published").read_text().splitlines() == [
+        "docker://ghcr.io/example/repo:" + tag for tag in ("0.12.0", "0.12", "latest")
+    ]

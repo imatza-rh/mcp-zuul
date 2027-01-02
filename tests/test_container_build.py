@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_release_refreshes_distribution_packages():
-    workflow = (ROOT / ".github/workflows/docker.yml").read_text()
+    workflow = (ROOT / ".github/workflows/native-image.yml").read_text()
     build = workflow.split("id: image\n", 1)[1].split("      - name:", 1)[0]
     assert "no-cache: true" in build
 

@@ -1,6 +1,19 @@
 name: Docker
 
 on:
+  pull_request:
+    paths:
+      - ".github/workflows/docker.yml"
+      - ".github/workflows/native-image.yml"
+      - "scripts/assemble_oci.py"
+      - "scripts/check_release.sh"
+      - "scripts/scan_image.py"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Recover the missing Docker image for the latest published tag"
+        required: true
+        type: string
   push:
     tags: ["v*"]
 
@@ -8,19 +21,33 @@ permissions:
   contents: read
 
 concurrency:
-  group: docker-${{ github.ref }}
-  cancel-in-progress: true
+  group: docker-${{ github.event_name == 'pull_request' && github.ref || 'publication' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      revision: ${{ steps.version.outputs.revision }}
     env:
       UV_PYTHON: "3.13"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '1' }}
+      - name: Resolve the latest published tag for recovery
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/main && "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$TAG"
+          git merge-base --is-ancestor "refs/tags/$TAG^{commit}" "$GITHUB_SHA"
+          git switch --detach "refs/tags/$TAG^{commit}"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.14.0"
@@ -30,57 +57,70 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --extra dev
       - name: Check the tag, tests and lint
+        id: version
+        env:
+          TAG: ${{ inputs.tag }}
         run: |
-          test "$GITHUB_REF_NAME" = "v$(uv version --short)"
+          version=$(uv version --short)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            test "$TAG" = "v$version"
+          fi
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           make test lint
 
-  build:
+  amd64:
     needs: verify
+    uses: ./.github/workflows/native-image.yml
+    with:
+      arch: amd64
+      version: ${{ needs.verify.outputs.version }}
+      revision: ${{ needs.verify.outputs.revision }}
+
+  arm64:
+    needs: verify
+    uses: ./.github/workflows/native-image.yml
+    with:
+      arch: arm64
+      version: ${{ needs.verify.outputs.version }}
+      revision: ${{ needs.verify.outputs.revision }}
+
+  build:
+    needs: [verify, amd64, arm64]
     runs-on: ubuntu-24.04
-    # This job also builds and tests the ARM64 RPM under emulation.
-    timeout-minutes: 120
+    timeout-minutes: 20
     outputs:
       artifact: ${{ steps.archive.outputs.artifact-id }}
-      digest: ${{ steps.image.outputs.digest }}
-      tags: ${{ steps.meta.outputs.tags }}
+      digest: ${{ steps.scan.outputs.digest }}
       checksum: ${{ steps.scan.outputs.checksum }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Install Grype
         run: sh scripts/install_scanner.sh grype
-      - name: Extract metadata
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+      - name: Download the two native archives by ID
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
-      - name: Build the release once
-        id: image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          outputs: type=oci,dest=${{ runner.temp }}/release.tar
-          platforms: linux/amd64,linux/arm64
-          tags: ghcr.io/${{ github.repository }}:${{ steps.meta.outputs.version }}
-          labels: ${{ steps.meta.outputs.labels }}
-          # Re-resolve packages in both the toolchain and runtime on each tag.
-          no-cache: true
-          sbom: true
-          provenance: mode=max
-      - name: Require both platform scans before handing off the archive
+          artifact-ids: ${{ needs.amd64.outputs.artifact }},${{ needs.arm64.outputs.artifact }}
+          path: ${{ runner.temp }}/native
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Verify, assemble and scan the exact index for publication
         id: scan
         env:
-          DIGEST: ${{ steps.image.outputs.digest }}
+          AMD64: ${{ needs.amd64.outputs.digest }}
+          ARM64: ${{ needs.arm64.outputs.digest }}
+          REVISION: ${{ needs.verify.outputs.revision }}
+          VERSION: ${{ needs.verify.outputs.version }}
         run: |
+          DIGEST=$(python3 -I scripts/assemble_oci.py "$REVISION" "$VERSION" \
+            "$RUNNER_TEMP/native/amd64.tar" "$AMD64" \
+            "$RUNNER_TEMP/native/arm64.tar" "$ARM64" "$RUNNER_TEMP/release.tar")
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
           bash scripts/check_release.sh "$RUNNER_TEMP/release.tar" "$DIGEST"
           checksum=$(sha256sum "$RUNNER_TEMP/release.tar")
           echo "checksum=${checksum%% *}" >> "$GITHUB_OUTPUT"
@@ -94,7 +134,10 @@ jobs:
           compression-level: 0
 
   publish:
-    needs: build
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    needs: [verify, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -112,7 +155,7 @@ jobs:
         env:
           CHECKSUM: ${{ needs.build.outputs.checksum }}
         run: |
-          [[ $CHECKSUM =~ ^[a-f0-9]{64}$ ]]
+          [[ $CHECKSUM =~ ^[a-f0-9]{64}$ ]] || exit 1
           printf '%s  release.tar\n' "$CHECKSUM" | sha256sum --check
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -120,17 +163,28 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Refuse to overwrite an existing version during recovery
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          TAG: ${{ inputs.tag }}
+          REVISION: ${{ needs.verify.outputs.revision }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$TAG"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$REVISION"
+          skopeo list-tags "docker://ghcr.io/$GITHUB_REPOSITORY" > tags.json
+          jq -e --arg version "${TAG#v}" '.Tags | type == "array" and length > 0 and all(.[]; type == "string") and index($version) == null' tags.json
       - name: Publish the scanned index and its attestations without rebuilding
         env:
-          TAGS: ${{ needs.build.outputs.tags }}
+          VERSION: ${{ needs.verify.outputs.version }}
           DIGEST: ${{ needs.build.outputs.digest }}
         run: |
-          while IFS= read -r tag; do
-            [[ $tag == "ghcr.io/$GITHUB_REPOSITORY:"* ]]
+          [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          for tag in "$VERSION" "${VERSION%.*}" latest; do
             skopeo copy --all --preserve-digests --digestfile pushed.digest \
-              oci-archive:release.tar "docker://$tag"
+              oci-archive:release.tar "docker://ghcr.io/$GITHUB_REPOSITORY:$tag"
             test "$(cat pushed.digest)" = "$DIGEST"
-          done <<< "$TAGS"
+          done
       - name: Attest image provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
