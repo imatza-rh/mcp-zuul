@@ -6,7 +6,7 @@ from urllib.parse import quote
 from mcp.server.mcpserver import Context
 
 from ..errors import handle_errors
-from ..helpers import api, app, clean, error, safepath
+from ..helpers import _sanitize_url, api, app, clean, error, safepath
 from ..server import mcp
 from ._common import _READ_ONLY, _no_log_url_error, _resolve
 
@@ -39,7 +39,8 @@ async def get_build_anomalies(
         return _no_log_url_error(build, uuid)
 
     # Build the Zuul build URL for LogJuicer
-    build_url = f"{a.config.base_url}/t/{quote(t, safe='/')}/build/{quote(uuid)}"
+    base = _sanitize_url(a.config.base_url)
+    build_url = f"{base}/t/{quote(t, safe='/')}/build/{quote(uuid)}"
 
     # Request a LogJuicer report — use log_client (no auth headers)
     # to avoid leaking Zuul tokens to the LogJuicer host

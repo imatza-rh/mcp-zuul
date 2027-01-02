@@ -266,7 +266,7 @@ async def get_change_status(
                         ctx, f"/tenant/{safepath(t)}/buildset/{safepath(bs_uuid)}"
                     )
                     # Both views use compact builds with elapsed time and report URLs.
-                    base = app(ctx).config.base_url
+                    base = _sanitize_url(app(ctx).config.base_url)
                     builds = []
                     for raw_build in bs_detail.get("builds", []):
                         build = fmt_build(raw_build, brief=True)
@@ -323,9 +323,9 @@ async def get_change_status(
         except (httpx.ConnectError, httpx.TimeoutException):
             pass  # Best-effort — network errors don't fail the whole call
         except (KeyError, ValueError) as exc:
-            log.warning("not_in_pipeline buildset fetch failed: %s: %s", type(exc).__name__, exc)
+            log.warning("not_in_pipeline buildset fetch failed: %s", type(exc).__name__)
         return json.dumps(result)
-    base = app(ctx).config.base_url
+    base = _sanitize_url(app(ctx).config.base_url)
     formatted = [fmt_status_item(item, brief=brief) for item in data]
     # Enrich with status_url and tenant
     for raw, fmt in zip(data, formatted, strict=True):
@@ -604,11 +604,15 @@ async def check_health(ctx: Context) -> str:
     except httpx.HTTPStatusError as exc:
         result["status"] = "error"
         result["http_status"] = exc.response.status_code
-        result["error"] = str(exc)
+        result["error"] = f"Zuul API returned HTTP {exc.response.status_code}"
     except httpx.ConnectError as exc:
         result["status"] = "unreachable"
-        result["error"] = str(exc)
+        result["error"] = (
+            "Connection refused"
+            if "connection refused" in str(exc).lower()
+            else "Cannot connect to Zuul API"
+        )
     except Exception as exc:
         result["status"] = "error"
-        result["error"] = str(exc)
+        result["error"] = f"Health check failed ({type(exc).__name__})"
     return json.dumps(result)

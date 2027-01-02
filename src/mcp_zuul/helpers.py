@@ -702,14 +702,20 @@ def is_ssl_error(exc: httpx.ConnectError) -> bool:
 
 
 def _sanitize_url(url: str) -> str:
-    """Strip userinfo (credentials) from a URL for safe display."""
-    parsed = urlparse(url)
-    if parsed.username or parsed.password:
-        safe = parsed._replace(netloc=parsed.hostname or "")
-        if parsed.port:
-            safe = safe._replace(netloc=f"{parsed.hostname}:{parsed.port}")
-        return safe.geturl()
-    return url
+    """Build the public Zuul base without changing the authenticated transport URL."""
+    if not url:
+        return ""
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError
+        # Validate the port before preserving the original authority.
+        _ = parsed.port
+    except ValueError:
+        raise ValueError("Invalid configured Zuul URL") from None
+    # Keep IPv6 brackets, explicit ports and encoded paths intact.
+    authority = parsed.netloc.rpartition("@")[2]
+    return parsed._replace(netloc=authority, query="", fragment="").geturl().rstrip("/")
 
 
 def clean(d: dict) -> dict:
