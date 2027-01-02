@@ -1,6 +1,7 @@
 """Kerberos sign-in must leave MCP usable for another request after an outage."""
 
 import asyncio
+import logging
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -89,6 +90,36 @@ async def test_failed_login_is_shared_and_recoverable(kerberos, monkeypatch, cap
     auth.side_effect = None
     assert await helpers.api(kerberos, "/tenants") == []
     assert auth.await_count == 2
+
+
+@pytest.mark.parametrize(
+    ("exception", "category"),
+    [
+        (RuntimeError, "RuntimeError"),
+        (httpx.InvalidURL, "InvalidURL"),
+        (type("PrivateTicket", (Exception,), {}), "unexpected"),
+    ],
+)
+async def test_login_debug_never_records_auth_state(
+    kerberos, monkeypatch, caplog, exception, category
+):
+    failure = exception("private state in a signed redirect")
+    auth = AsyncMock(side_effect=failure)
+    monkeypatch.setattr(helpers, "kerberos_auth", auth)
+    with (
+        caplog.at_level(logging.DEBUG, logger=helpers.log.name),
+        pytest.raises(ValueError, match="Kerberos authentication failed") as raised,
+    ):
+        await helpers.app(kerberos).ensure_authenticated()
+    auth.assert_awaited_once()
+    assert raised.value.__suppress_context__
+    assert "private state" not in str(raised.value)
+    assert "private state" not in caplog.text and "PrivateTicket" not in caplog.text
+    records = [
+        r for r in caplog.records if r.name == helpers.log.name and r.levelno == logging.DEBUG
+    ]
+    assert any(r.getMessage() == f"Kerberos authentication failed ({category})" for r in records)
+    assert all(r.exc_info is None and failure not in (r.args or ()) for r in records)
 
 
 @respx.mock
