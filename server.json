@@ -20,38 +20,33 @@
       "environmentVariables": [
         {
           "name": "ZUUL_URL",
-          "description": "Zuul base URL (e.g. https://softwarefactory-project.io/zuul)",
-          "required": true
+          "description": "Zuul base URL without credentials (e.g. https://softwarefactory-project.io/zuul)",
+          "isRequired": true
         },
         {
           "name": "ZUUL_DEFAULT_TENANT",
-          "description": "Default tenant name",
-          "required": false
+          "description": "Default tenant name"
         },
         {
           "name": "ZUUL_AUTH_TOKEN",
-          "description": "Bearer token for authenticated instances",
-          "required": false
+          "description": "Optional bearer token. Leave unset when using Kerberos.",
+          "isSecret": true
         },
         {
           "name": "ZUUL_USE_KERBEROS",
-          "description": "Enable Kerberos/SPNEGO authentication (true/false)",
-          "required": false
+          "description": "Enable Kerberos/SPNEGO authentication (true/false)"
         },
         {
           "name": "MCP_TRANSPORT",
-          "description": "Transport mode: stdio, sse, or streamable-http (default: stdio)",
-          "required": false
+          "description": "Transport mode: stdio, sse, or streamable-http (default: stdio)"
         },
         {
           "name": "ZUUL_ENABLED_TOOLS",
-          "description": "Comma-separated list of tools to enable (disables all others)",
-          "required": false
+          "description": "Comma-separated list of tools to enable (disables all others)"
         },
         {
           "name": "ZUUL_DISABLED_TOOLS",
-          "description": "Comma-separated list of tools to disable",
-          "required": false
+          "description": "Comma-separated list of tools to disable"
         }
       ]
     }
